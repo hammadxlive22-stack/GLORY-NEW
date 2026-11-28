@@ -23,8 +23,8 @@ logger = logging.getLogger("tg_control")
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-TG_BOT_TOKEN: str = os.environ.get("9175483213:AAFpmQn6wdoQ2A91BLnxcW0wvEl-Omfvr-U", "")
-_raw_admins = os.environ.get("8897755868", "")
+TG_BOT_TOKEN: str = os.environ.get("TG_BOT_TOKEN", "")
+_raw_admins = os.environ.get("TG_ADMIN_IDS", "")
 ADMIN_IDS: set[int] = {
     int(x.strip()) for x in _raw_admins.split(",") if x.strip().isdigit()
 }
