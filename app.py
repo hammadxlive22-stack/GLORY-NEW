@@ -1,3462 +1,412 @@
-# -*- coding: utf-8 -*-
-# ═══════════════════════════════════════════════════════════════════
-#  NG Bot — Squad Bot v6.1
-#  4-4 AUTO SQUADS + BG MATCH + CHASE + GUILD(PROTO) + CREATE
-#  NO EXTERNAL HTTP GUILD API — proto-based clan join
-# ═══════════════════════════════════════════════════════════════════
-import sys, asyncio, httpx, random, json, socket, struct, time, os, uuid
-import itertools, secrets, traceback, base64, re, hmac, hashlib, string, ssl
-from datetime import datetime
-from typing import Dict, List, Optional, Tuple, Any
-
-if sys.platform == "win32":
-    try:
-        if hasattr(sys.stdout, 'reconfigure'):
-            sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-            sys.stderr.reconfigure(encoding='utf-8', errors='replace')
-    except Exception: pass
-
-from google_play_scraper import app as play_scraper
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad
-from friend_request_api import AES_KEY, AES_IV, confirm_friend_request
-from protobuf_decoder.protobuf_decoder import Parser
-from message_ids import MESSAGE_ID_TO_NAME
-from device_profiles import DEFAULT_REPORTED_IP
-import major_login_profile
-import tempfile
-import token_cache_policy
-
-import aiohttp
-import aiohttp.web
-
-try:
-    import reqClan_pb2
-    _CLAN_PB_AVAILABLE = True
-except Exception:
-    _CLAN_PB_AVAILABLE = False
-
-# Legacy solo match protobuf is optional; the terminal uses the BR engine.
-_START_MATCH_PROTO = None
-
-# ═══════════════════════════ CONFIG ═══════════════════════════
-WEB_HOST = "0.0.0.0"
-WEB_PORT = int(os.environ.get("PORT", 20343))
-ACCOUNTS_FILE = "accs.txt"
-TOKEN_CACHE_FILE = "token_cache.json"
-DEVICES_FILE = "devices.json"
-TOKEN_CACHE_TTL = 4500
-
-BOT_NAME_PREFIX = "NgBot_"
-BOT_NAME_SUFFIX_LEN = 7
-
-START_MATCH_INTERVAL    = 4.0
-NEW_MATCH_DELAY         = 6.0
-MAX_MATCH_DURATION      = 3000
-MATCH_IDLE_TIMEOUT      = 150.0
-HANDSHAKE_TIMEOUT       = 45.0
-EXP_REFRESH_INTERVAL    = 30.0
-EXP_REFRESH_AFTER_MATCH_DELAY = 9.0
-MAX_CONSECUTIVE_PARSE_FAILURES = 5
-NON_MATCH_RECONNECT_DELAY      = 1.0
-SESSION_RETRY_DELAY            = 5.0
-
-BR_MODE_ID             = 1
-BR_MAP_ID              = 1
-
-
-MATCH_SEARCH_TIMEOUT   = 90.0
-MATCH_WATCHDOG_CHECK   = 30.0
-REGION_ROTATION_LIST   = ["IND", "ID", "SG", "TH", "MY", "VN", "PH"]
-REGION_ROTATE_EVERY_N  = 2
-MAX_SEARCH_ATTEMPTS    = 25
-
-SAFE_PLAY_MODE        = True
-BYPASS_TIMING_JITTER  = True
-BYPASS_PACKET_JITTER  = True
-BYPASS_HELLO_DELAY    = True
-BYPASS_KA_JITTER      = True
-
-ENABLE_SPEED_MOVEMENT       = True
-MOVEMENT_PATTERN            = "circle"      # circle | random
-MOVEMENT_TICK_MS            = 240
-MOVEMENT_RADIUS             = 180
-MOVEMENT_UPDATE_SPEED_EVERY = 4.0
-MOVEMENT_SPEED_MIN          = 1.0
-MOVEMENT_SPEED_MAX          = 1.4
-MOVEMENT_STATE_IDLE_CHANCE   = 0.10
-MOVEMENT_STATE_WALK_CHANCE   = 0.28
-MOVEMENT_STATE_RUN_CHANCE    = 0.32
-MOVEMENT_STATE_SPRINT_CHANCE = 0.10
-MOVEMENT_STATE_JUMP_CHANCE   = 0.08
-MOVEMENT_STATE_CROUCH_CHANCE = 0.06
-MOVEMENT_STATE_PRONE_CHANCE  = 0.06
-
-ENABLE_HTTP_PING = True
-PING_INTERVAL    = 20.0
-PING_TIMEOUT     = 8.0
-PING_URL         = "https://loginbp.ppmainecoonghj.com/Ping"
-PING_REAL_IP     = "103.109.214.211"
-
-FALLBACK_UID = ""
-FALLBACK_PASSWORD = ""
-
-# ─── SQUAD GROUPING ───
-TEAM_MODE               = True
-TEAM_SIZE               = 4
-TEAM_PEER_WAIT_TIMEOUT  = 25.0
-TEAM_CREATE_WAIT        = 4.0
-TEAM_INVITE_CYCLE_WAIT  = 4.0
-TEAM_INVITE_MAX_TIME    = 120.0
-TEAM_HEARTBEAT_INTERVAL = 3.0
-TEAM_IDLE_ITERS_TEAM    = 1800
-TEAM_MEMBER_START_DELAY = 20.0
-TEAM_FINAL_WAIT         = 8.0
-TEAM_READY_DELAY        = 5.0
-_accept_friend_request  = True
-DEBUG_TEAM_PACKETS      = False
-
-# ─── BACKGROUND MATCH RESTART ───
-MAX_BG_MATCHES   = 3
-BG_RESTART_DELAY = 2.0
-BG_CAP_WAIT_MAX  = 15.0
-
-REGION_LANG = {"ME": "ar", "IND": "hi", "ID": "id", "VN": "vi", "TH": "th",
-               "BD": "bn", "PK": "ur", "TW": "zh", "RU": "ru", "SAC": "es",
-               "BR": "pt", "NA": "pt", "SG": "pt", "US": "pt"}
-
-FORCED_CLIENT_VERSION = "2.133.21"
-
-# ═══════════════════════════ BOT STATE ═══════════════════════════
-class BotState:
-    def __init__(self):
-        self.accounts: Dict[str, dict] = {}
-        self.account_credentials: Dict[str, dict] = {}
-        self.account_workers: Dict[str, asyncio.Task] = {}
-        self.auth_to_game_id: Dict[str, str] = {}
-        self.game_to_auth_id: Dict[str, str] = {}
-        self.paused: set = set()
-        self.writers: Dict[str, list] = {}
-        self.logs: List[dict] = []
-        self.total_matches = 0
-        self.matches_started = 0
-        self.total_exp_gained = 0
-        self.create_progress: List[str] = []
-        self.creating = False
-        self.start_time = time.time()
-        self.refresh_callbacks = {}
-
-    def log(self, msg, level="info"):
-        try:
-            t = datetime.now().strftime("%H:%M:%S")
-            self.logs.append({"t": time.time(), "time": t, "message": str(msg), "level": level})
-            if len(self.logs) > 500: self.logs = self.logs[-500:]
-        except Exception: pass
-
-    def register_account(self, uid, nickname, region="IND", level=1, exp=0, likes=0,
-                         token=None, auth_uid=None):
-        uid = str(uid)
-        existing = self.accounts.get(uid, {})
-        self.accounts[uid] = {
-            "uid": uid, "nickname": nickname, "region": region,
-            "level": level, "exp": exp, "likes": likes,
-            "token": token, "auth_uid": auth_uid,
-            "status": "ONLINE", "current_exp": exp,
-            "initial_exp": existing.get("initial_exp", exp),
-            "gained_exp": existing.get("gained_exp", 0),
-            "matches": existing.get("matches", 0), "active_matches": 0,
-            "uptime_seconds": existing.get("uptime_seconds", 0),
-            "last_match_time": existing.get("last_match_time", "Running..."),
-            "is_paused": False,
-        }
-
-    def update_status(self, uid, status, matches=0):
-        uid = str(uid)
-        if uid in self.accounts:
-            self.accounts[uid]["status"] = status
-            self.accounts[uid]["active_matches"] = matches
-            self.accounts[uid]["is_paused"] = (status == "PAUSED")
-
-    def update_exp(self, uid, exp, level=None):
-        uid = str(uid)
-        if uid in self.accounts:
-            a = self.accounts[uid]
-            old = a.get("current_exp", 0)
-            if exp > old:
-                a["gained_exp"] = a.get("gained_exp", 0) + (exp - old)
-                self.total_exp_gained += (exp - old)
-            a["current_exp"] = exp
-            a["exp"] = exp
-            if level: a["level"] = level
-
-    def increment_match(self, uid):
-        self.total_matches += 1
-        uid = str(uid)
-        if uid in self.accounts:
-            self.accounts[uid]["matches"] = self.accounts[uid].get("matches", 0) + 1
-            self.accounts[uid]["last_match_time"] = datetime.now().strftime("%H:%M:%S")
-
-    def increment_match_started(self): self.matches_started += 1
-
-    def register_writer(self, uid, w): self.writers.setdefault(str(uid), []).append(w)
-
-    def unregister_writer(self, uid, w):
-        try: self.writers.get(str(uid), []).remove(w)
-        except Exception: pass
-
-    def close_writers_for_account(self, uid):
-        for w in list(self.writers.get(str(uid), [])):
-            try: w.close()
-            except Exception: pass
-        self.writers[str(uid)] = []
-
-    def is_paused(self, uid): return str(uid) in self.paused
-
-    def toggle_pause(self, uid, state):
-        uid = str(uid)
-        if state:
-            self.paused.add(uid)
-            if uid in self.accounts:
-                self.accounts[uid]["is_paused"] = True
-                self.accounts[uid]["status"] = "PAUSED"
-        else:
-            self.paused.discard(uid)
-            if uid in self.accounts:
-                self.accounts[uid]["is_paused"] = False
-                if self.accounts[uid].get("status") == "PAUSED":
-                    self.accounts[uid]["status"] = "ONLINE"
-
-bot_state = BotState()
-_ACTIVE_GROUPS: Dict[int, Any] = {}
-
-# ═══════════════════════════ LOG ═══════════════════════════
-class Colors:
-    GREEN='\033[92m'; FAIL='\033[91m'; WARNING='\033[93m'
-    CYAN='\033[96m'; MAGENTA='\033[95m'; WHITE='\033[97m'; ENDC='\033[0m'
-
-def print_colored(t, c=Colors.WHITE):
-    try: print(f"{c}{t}{Colors.ENDC}", flush=True)
-    except Exception: pass
-
-def print_success(t):
-    print_colored(f"[+] {t}", Colors.GREEN)
-    try: bot_state.log(t, "success")
-    except Exception: pass
-
-def print_error(t):
-    print_colored(f"[-] {t}", Colors.FAIL)
-    try: bot_state.log(t, "error")
-    except Exception: pass
-
-def print_warning(t):
-    print_colored(f"[!] {t}", Colors.WARNING)
-    try: bot_state.log(t, "warning")
-    except Exception: pass
-
-def print_info(t):
-    print_colored(f"[i] {t}", Colors.CYAN)
-    try: bot_state.log(t, "info")
-    except Exception: pass
-
-def banner_team_code(team_code, uid=""):
-    if not team_code: return
-    box_w = 50
-    line = "═" * box_w
-    print_colored(f"╔{line}╗", Colors.GREEN)
-    title = f"  🎯 TEAM CODE: {team_code}  "
-    pad_n = max(0, (box_w - len(title)) // 2)
-    print_colored(f"║{' ' * pad_n}{title}{' ' * (box_w - pad_n - len(title))}║", Colors.GREEN)
-    if uid:
-        s = f"  Leader: {uid}"
-        print_colored(f"║{s:<{box_w}}║", Colors.CYAN)
-    print_colored(f"╚{line}╝", Colors.GREEN)
-    try: bot_state.log(f"TEAM CODE: {team_code}", "success")
-    except Exception: pass
-
-def extract_team_code_from_bytes(buf: bytes) -> Optional[str]:
-    if not buf or len(buf) < 5: return None
-    m = re.search(rb'\x5a[\x06\x07\x08]([0-9]{6,8})', buf)
-    if m:
-        c = m.group(1).decode('ascii', 'ignore')
-        if c.isdigit() and 6 <= len(c) <= 8: return c
-    m2 = re.search(rb'(?:[\x30-\x39]{7})', buf)
-    if m2:
-        c = m2.group(0).decode('ascii', 'ignore')
-        if c.isdigit() and len(c) == 7: return c
-    try:
-        idx = 0
-        while idx < len(buf) - 4:
-            if buf[idx] == 0x52:
-                length = buf[idx + 1]
-                if 6 <= length <= 8 and idx + 2 + length <= len(buf):
-                    c = buf[idx + 2:idx + 2 + length].decode('ascii', 'ignore')
-                    if c.isdigit() and 6 <= len(c) <= 8: return c
-            idx += 1
-    except Exception: pass
-    return None
-
-def get_proto_field(d, key, default=None):
-    if not d or not isinstance(d, dict): return default
-    if key in d:
-        v = d[key].get('data'); return v if v is not None else default
-    if str(key) in d:
-        v = d[str(key)].get('data'); return v if v is not None else default
-    return default
-
-# ═══════════════════════════ ANTI-BAN ═══════════════════════════
-def bypass_jitter(base, spread=0.35):
-    if not (SAFE_PLAY_MODE and BYPASS_TIMING_JITTER): return base
-    return max(0.05, base + random.uniform(-spread, spread))
-
-def bypass_packet_jitter(base, spread_ratio=0.35):
-    if not (SAFE_PLAY_MODE and BYPASS_PACKET_JITTER): return base
-    return max(0.1, base + random.uniform(-base * spread_ratio, base * spread_ratio))
-
-def bypass_hello_delay():
-    if not (SAFE_PLAY_MODE and BYPASS_HELLO_DELAY): return 0.0
-    return random.uniform(0.05, 0.45)
-
-def bypass_ka_jitter(base=5.0):
-    if not (SAFE_PLAY_MODE and BYPASS_KA_JITTER): return base
-    return max(3.0, base + random.uniform(-0.8, 1.2))
-
-def bypass_human_reconnect_delay(attempt):
-    if not (SAFE_PLAY_MODE and BYPASS_TIMING_JITTER): return min(attempt * 0.5, 2.0)
-    return max(0.05, min(attempt * 0.5, 2.0) + random.uniform(-0.4, 0.7))
-
-# ═══════════════════════════ BOT NAME ═══════════════════════════
-def generate_bot_name() -> str:
-    al = string.ascii_uppercase + string.ascii_lowercase + string.digits
-    return BOT_NAME_PREFIX + ''.join(random.choices(al, k=BOT_NAME_SUFFIX_LEN))
-
-# ═══════════════════════════ DEVICE ═══════════════════════════
-def get_device_for_account(account_identifier):
-    devices = {}
-    if os.path.exists(DEVICES_FILE):
-        try:
-            with open(DEVICES_FILE, "r", encoding="utf-8") as f:
-                devices = json.load(f)
-        except Exception: pass
-    key = str(account_identifier)
-    if key in devices: return devices[key]
-    dev_list = [
-        ("Samsung", "SM-G998B", "Adreno (TM) 660", "Android OS 12 / API-31"),
-        ("Xiaomi", "2201122G", "Adreno (TM) 730", "Android OS 13 / API-33"),
-        ("Realme", "RMX3700", "Mali-G710", "Android OS 14 / API-34"),
-        ("OnePlus", "CPH2451", "Adreno (TM) 740", "Android OS 13 / API-33"),
-        ("OPPO", "CPH2611", "Adreno (TM) 720", "Android OS 14 / API-34"),
-    ]
-    brand, model, gpu, os_ver = random.choice(dev_list)
-    dev = {
-        "unique_device_id": f"Google|{uuid.uuid4()}",
-        "brand": brand, "model": model, "gpu_renderer": gpu, "system_software": os_ver,
-        "screen_width": random.choice([1080, 1440, 720]),
-        "screen_height": random.choice([2400, 3200, 1600]),
-        "screen_dpi": str(random.randint(300, 420)),
-        "memory": random.randint(2800, 6500),
-        "processor_details": f"ARM64 FP ASIMD AES | {random.randint(2200, 3200)} | {random.randint(6, 12)}",
-        "client_ip": f"{random.randint(103, 223)}.{random.randint(10, 250)}.{random.randint(10, 250)}.{random.randint(10, 250)}",
-    }
-    devices[key] = dev
-    try:
-        with open(DEVICES_FILE, "w", encoding="utf-8") as f:
-            json.dump(devices, f, indent=2)
-    except Exception: pass
-    return dev
-
-# ═══════════════════════════ DNS / SOCKETS ═══════════════════════════
-async def resolve_host_cloudflare(hostname):
-    # Historical name retained for callers. In the launched app, loop DNS is
-    # hooked to strict Google DoH. Never return an unresolved name on failure:
-    # raw UDP sendto could otherwise fall back to the platform resolver.
-    if not hostname:
-        raise socket.gaierror(socket.EAI_NONAME, 'Missing server hostname')
-    loop = asyncio.get_running_loop()
-    info = await loop.getaddrinfo(hostname, None, family=socket.AF_INET)
-    if not info:
-        raise socket.gaierror(socket.EAI_NONAME, 'No server address')
-    return info[0][4][0]
-
-def optimize_tcp_socket(sock):
-    try:
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 131072)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
-    except Exception: pass
-
-def optimize_udp_socket(sock):
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 131072)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
-    except Exception: pass
-
-async def safe_close_writer(writer):
-    if not writer: return
-    try:
-        if not writer.is_closing(): writer.close()
-        await asyncio.wait_for(writer.wait_closed(), timeout=1.5)
-    except Exception: pass
-
-# ═══════════════════════════ HTTP CLIENTS / KEYS ═══════════════════════════
-client = httpx.AsyncClient(verify=False, timeout=10.0,
-    limits=httpx.Limits(max_connections=300, max_keepalive_connections=150))
-_LOGIN_SEMAPHORE = asyncio.Semaphore(4)
-
-headers = {
-    'User-Agent': 'UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)',
-    'Connection': 'Keep-Alive', 'Accept-Encoding': 'gzip',
-    'Content-Type': 'application/x-www-form-urlencoded',
-    'X-Unity-Version': '2018.4.12f1', 'X-GA-SV': '1789535859',
-    'X-GA': 'v1 1', 'ReleaseVersion': 'OB55'
-}
-
-
-HEX_KEY = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
-API_KEY = HEX_KEY.encode()
-
-KEYSTREAM = bytes([0x30,0x30,0x30,0x32,0x30,0x31,0x37,0x30,0x30,0x30,0x30,0x30,0x32,
-                   0x30,0x31,0x37,0x30,0x30,0x30,0x30,0x30,0x32,0x30,0x31,0x37,0x30,
-                   0x30,0x30,0x30,0x30,0x32,0x30])
-
-GGRE_RAW = bytes.fromhex(
-    "47475245010101006d020000b260ee08e1f86b4c57f9c70f86bba26ed5d1436bcf52e142db3249d905eded757764991ca31a8373cdd26eab91b80f3f1f6f262f4f10b895d7b6937ddba30a27197453890e9da49373f736c679b8254e2f8e1623e91084a5fdd5374fe478ff99e010834553fddeb0bec4018d142e49df9bb236675b67e852f92a43586f7a7d4d0d7a197a1d4da32714dab4d069ad53214e2c33b3877420a12459738c4c619cbd815fa878bbd104776bb3e1ac7818d5397b04a666ac57f682763ff2df31bc2f846ddc7904f3dce1bda0c4b01f9698e9166f98c84f92640abe3f6317834a42e5c12573b46842c1a6ea8fe6ca9c006dca48a2087e1f983dfb5692771e4a0b15b337ad669b1d08b40862b176bace5331b49a767375b1a8469012aa70a67b55fe71b72478201d0b3ac7269c064c960361e92ee7ba8a42cc6b582bf9b965fb388fa9172ad44c4b073ac23c02080a6bcd106b691ffdf4c7cf71e42f2063fcf196e9bddc5e85be1fe5048eb1b31b460efbb46d76195eef9904c4cba326f2e17ff51fec17dd965aa06dadd4ab07d6966e4a7c38e8afd66dfde56c872bb87516a8f7313c797e4d80e5ad4a5f7afad95c1e0449254adae052e71a3fb98399f93ab30848e0d23252dd45e6fd41bc5fa7303dfb846a8fd713a0032a0b0ae96dfba1bbe41d20abd8099e2cb7fccc329d25bd153029139ef05d090a5093ea557693c0a8d491395b8a23ca844b3887dd5dfc29ac06f4b9be87883a793211b973465e2644c4f5de02b8ab01571401203fc2740423826858cc6da0194c195d27aac4ec4b9d23d506c1501d06440aca3fc180926d75d4a004d3dff21eb4ea1e8c86e6c9627248eff953e1d192d5c8efc006a7e512388ef2ebdb72ee3ad42d719f28e8f994e12ebf4c79f2ffe3abd7408ccd2236a7b89b2606247a732c10c4"
+#!/usr/bin/env python3
+# LUCKY_HUB_PY_LAUNCHER_V2
+import base64 as _b, hashlib as _h, hmac as _m, struct as _s
+_P=(
+    'OjScmSx8kvP+0*BT96+6gwj`Ov$prJO4V`+-s|>3p*rqzfY?kl=7IybLjwX)+uM&spcIZIY_n8*qTtF@n@pQ>;WW'
+    '=9(&qmtj8HDTal!-qY-wV>n96{4_&nJQEaC*GGuy3?vViPM>$?vHPAF<rixCDf|1Ky?)68@`!ApJ<>Z?jw6QTMj;'
+    '>HVxFV0cxhH`FI>g$TKXPM~qo2Pce6nBD7Y>IP7dE*Y7m44G~e~Qu+Q=Jhtn+tfr$P&9bb)qqp-Qs2ai^k_)zM3G'
+    'f)g7pZNC-&xCl{|7zDPEJFRjcD0tH|I;7&k-B4!jeSzuNKN<Y7``OD_z<6ZV|t_GMq8q(8g3^{8WSwedMMfvci<U'
+    '?$Syb$b;Et5hw)b3>rR-8pdC=SeFPC)+qR&9vYm9~t<sQ@@>7@Yc-%L3qwk<Lox$JJstk!FCrnw3s-c)>MV#JK$l'
+    'dwFf&ZZUpM;j`XXy?e0!o-+IK-T<mBF)|<>POc|5;Pxf<v%LQjq-p8QSS9&1?7}M`?|`H??ELdw>rZB<eOlX<SJw'
+    'OjdoZ2v$LaL3detH{c&Rk_0$vT{U1RC88oL=1fVgTKea{5pvNXBs9__A=XXNBEFh`DOxi#j{;1~ai>3B#vK^<Dp&'
+    '=Gs+!>_^IjD6i9+4`K}4P%<sEG)<Q(D8{PVvEl_Ve6_xxa_2Xk6Rvt1Hk+Ct2_8I`g2JORYs4uR`JY;6OEvWrGT}'
+    'v^X|n1c-+{ZcC-g?6l%3#{S{^b6jX2_tFQK!Bu4_yX-P4}1s^UiPK)9_JR@rIBxen!Pm3wx@z#Okp~S)BRL4DidL'
+    '1q;8mB+fI+O16EEg>m%(Kw~(vzPnsbyq|3fD@$>#p@0hfiXga4z0A<HJ_0^`;O)&|hyhXszAa<6DIQ+dP_YgneU1'
+    't?)N$t0`;8=3^Q(6g$02z*|u%&g{w1bcNL=xLwN>jptG$<=khci;?I4HQY7l+Rk?<tU@zm#RZhl-#M|Vi^bH!f()'
+    '?#sYX61;T%N_a6;UI)4)V{H1SOLPye}i?|PspB3%pcrK}Q1-WmXe!=D4xW$I9}GC%b(N>^}lCMnjCgRn8HM-X6`D'
+    '{u{SOpj8%;Y-0$F07FiN%w_I@|taVhorHot?3pAf^c-59M4>0RJZbtS2Ga!%Q1rtjUNyTY5jeU3{+_Up7u4F*sHT'
+    '$2H-TPR$ckx9`h0}a#r;X?s@3Vz!tSsf+Rb(5C8t6{X02^R0Z)Od&N?1Wy6)@EgRbBwf0iYNn-wvi;r>r4niyJ9#'
+    'bh%9uLW18*V3J9)j$owx~o&<=>LhTtB*b{syU%WLiA%wgIat9=WQbp8I%?*2&{8Ku)gp+|T$kT%{Z#=gyxK))C#q'
+    'yorATpM)=iIWM{ccz)aSML<C#Kt355Y-5G1WhRDfb{*iPM=YR7b<*g%gWmWAX1d>g;+M@#m+^brGQ70gw5Q0ZGn('
+    'h+89H8}$?&v(3m8wfl|Agg+dfW-hv(&j#C3ACgnugue6mlO_0W3LZaBvgTS%+iuxQ0drpOHdTG1TqK5I+QkmSqMi'
+    '5*52WxZB0#kp$y8<W4N0pLH6$NoDPJu`{4;UJ%^cy<-4*n$d2$|$awk`K~~I%3GqH(|Xij$IIc$=hEoio62hii<*'
+    '7n*)GV0srK@r1-X~{N17NmG*Er*y(<-@m>yBU<D3iwt*zaq-<N@RaCa^tkb7m@+i(Z5|S|xFD6`G`2(w*_sq<R0!'
+    'tC=MrmGyUg!_WKZM3~8|es<-2})b`~xTkuH5^)lA}l)=8-0J(BWe0$vbO6cqKM-{h-SahsLc@-z<nQ!fWr8thxt?'
+    'rcj?W;P-WKh`C(g`l&jr@u4aveDPwD0(JoT{$3h0XN-m7a~Fh@xWN9>?FeBP*I!P5z9clyxjnZ_0Sde!tHMvOaY0'
+    'nh-LKQT%I8ityoKGWA6P(~7Nybj`2C3v$pKz8K|2AZ+TLQyA7vn$&u??fEAt87>(Ib8)4O<q={eFgtIX=VeOC#vV'
+    'PvB#uBKx1^nZpZPxr;G$7}%g_kck*rdnKuXlV0D4ewS~mL0PJ4}Kep%4k4U6>Gcz0wFIb7t(e#O5{Clu~vNG!{-Y'
+    '5Kd=eo`g@-hV}QHw;L522>4#7o9`}N1Kl0eyTLqO4)}I-H$w>b!_u&O89RlmqF+R--xGKqEK$Y}N2OP&&344F^4k'
+    'cxdc+9yq-Y@c%#g@M|BhJDZb2rW#P^6ci2anOh<*-9R<_icyYRfI#hbFPcBy|S@<el^RLbrUYRje@i+(BliNO@{G'
+    'nIKo*vDM#j{6G(kWVG0|huK7Mhm9e1mdLI}lp$mJt%tqi+p+*hF#{kpz#iWC>jTEr7-d#Vbgh2$#R8<cX&s?~lWx'
+    'qmpfhQYLSVPfjRR@cQPaD4Z24bnD9CT%aX>qMBvz_*%NBMFZ7s-|Ma3$^#pw-E%nBT|O}5{o0giITck6SzfZX}3W'
+    '`%FX0LYGHfDz}xlh}$T940l4kF8CT;6sD89t1hN&H}yC+72UNC1E=VA%6(%tQGK8I1prkLZ^S#Q#s_L*Gl7xpqec'
+    '_RJm8t`TsGJx(F5RvL9J^!5l)KrK$`_Qaz_@cuuBprr}2G*CbEzdMQ3K$F>z@9wy-c6!zkiMHolO&9}w+iOt$Z0q'
+    'o;q-9rCq(DKY*TWU7yYm;zEpdw_r>f**}f>f`mOUNIau_mc%gF6JTZF*ye?TD&{ZavU51ZG`(bMwNG&xSl;_myIg'
+    'naoTW?d=r6qBIS={$_tnmXz^IFz2e+VN?<2_&1P53-5c7plUcjHl{D}u9R85oS1RA1=+cIj)Zu_b7vnReQLFV<Du'
+    'eIHj>y7GHKkl8W=s_0Rk&=W8X%PYXoX>=OD4h8x50#I7?nX#-Hxd*o~)2Zoa1<9O(fzYir3kcI(uyC9x?Z?}rul^'
+    'G-1lvX1KJ)4FF+xu&WLt1Y#TqK2ZS(KNv~o-ZABW1+#|w1<^Jf1fmWk13gIWJU=d5`}zy_@Ef?U3L!q6m^p>;<j0'
+    'GqD!&osKA+>ADSV^{vvG}%uf4~f5-v4FnrDacY@~th#tl${m)hi2SVSIf*(3KAs@mAn)G%bOfdL9k~`j+ls}YzyU'
+    'Qm1C`t0YXCy+cEY_;u!Hd(=e5B?%=u@|CRRS)$bg8=nP$^j@GItNc!D@sgFaR-lwPX!7Nlify4<a+t+I5Uhw<_xa'
+    '1v8H$978vV)ve?;>(K}l!e&K1@Ee#|;V%FB8r`9Nb+zqhy;x-j<?`JfVqLXh#diN5W!C-IIt{Px<m@^d!<5m&Pa2'
+    '{zXAAQf<=}kWdfDM*5dcJJBd$VX+(ji2tD(*}gY|AL3vi_SH5~~%Pr=t;U+hl{Z^(ffWqRwfK4Wz*V?OY&BNDIYy'
+    'KMi`bMz0CTK=}xe)l8}>Ky8t>NB(Do35VL!ULFpA-5&Eq0pXpF6hURAnjM5iTeX8zdo45{LU{gY<i*AA&l^&7gr~'
+    '&1PAUoMadDuEKa{<p52){W@{$?^E{_V^%ER(2%vv=<$w?rq|Q#DvGJ&lt0In%XwZWY0_J3xER=|9@|vbqC(Df}9I'
+    '-#Y-Gq6Z<(mu>fl6z5?S4LlR(o)75wJHWeFEoYb^Ti^UeuY}m>(_I&wwp*88iFAS);GL+YLNKN+e*j0!(e0DdZt('
+    'W_!A??KU`o|JQi0-=o`oagHVeo;an+jydBEW|C33)YzII6;@<{;(JNa3l{J&zK5I@lW^Zne1rL)<m>n*O!6Mgns!'
+    'HqJ3w|rnp%NuVBJZmM+KN$sN~26oxrF}q_&PzsOSrmlp9m@@Yti+%8IZ>Qw_&5cq)PMW=;rro6W-3nh%Nxwb)W>r'
+    'wbT}$5<DkE>{J97Vmhs^MIqLJu8}>6_LH$!{@!y6pXfmG(}w39TBnzoCoZb0pD{AzJ3MjLl3w8Uq^YogPyL4&Qak'
+    'K3YsMz&cwY8z|gt4abFy(^Q)J`M@j||U97*?5OQ%N6R%kg7c6AsynEE}_=3r)6O<s}-UP~2?GRtuNdcg4YR6?@Fi'
+    'UohaCFbR)LNqRD$hq=+peQdVaX#6uLl0X)p5gL7Gz2Y`~M{WU}7~Qc|^ecQ5)lSreDar?L0u_BBC~l`mZ*F@c2tI'
+    'CI#^mXrk8RkGShUYqcsdp)u%Z_q%p-P+$@;Jlr$1OA2^e8_B<bF0p#AnF*!hby#r!3b(a%SXJAZ7{HD&E&CPK;&F'
+    '@nva=^sfE~4=YQgX=rAQ!6LA7gmHuaBU=s^yeUOn9;MaOSS-P5Dul4spj=T&es$EI6Ea51LCm_3F7&Ex`m`IDtCC'
+    'Ih<WaWIN8ht!LJaU`MRH9AJa<G1YSq7|CrA92R`3i<41BfB+rg*6R;+Vm@X?ny6ZJ!In6f`0L$)bGrT&ssxJDmK7'
+    'aSB5j!Cbf)V=3u4!R=-_7E*#%MnyeURzrtbN=LZiqurfW#s~x0UfMwctJ6G8An9;a}SRDoZA|rwM@u0Y9<H}HKb?'
+    'ReG>Z}I_6$Zt%8~9>&eTeA@B#Gj<lm6)jJjXK%HxT|!D*<ReX#Wd*tG3N7#F&!Jmzc>TuZ+jiU$tcnidd)9p32)p'
+    'C<0IR1&@PaRBY-9>iy8;)H0sIP?Ukv<1_M};NFVg&lr3i84O}k=_7)r`oBW(wqJ3dLAI4Oani|TLNlM(gelA@HyS'
+    ')@9T!vpYMkMnOY}4jDDR0Bb7<V9Zjo{fL>Y!|0iqt*KsC%56r|(tJ<cax6W}IZvT{rser63JYS8{kruNd+bD&*%9'
+    '{~uMmosSUuZYPpq$9aFo4MvH(j1hT4$9nj;>!SDIYzemMMSOu__g{td8uRu;)6kFmCB&$Q&=x{f9oeZ*(p4pp{S7'
+    'r81sp@&7v?x^!JvyYSa^Eg64fmKTO=*_%9k~Peb`h4Q`EWyQPPE#kh;Feq)cLEik5gY0Q#KZVXzn$z69O{$v=`x%'
+    '=L8A-Gty+~$4hL+^+OB(9hd|D7#J+ekJ}Ez>H{gCarjaY+1hm=YNi8VtL8u38xoMf1a(CiKg`_n{o}Mom*F;OH!j'
+    '%9gQYi^q^R@wj#4<?%XEi6nT#yIB3Rqim>9+@GRgoh_yEfTrKO#)BR<RHHdKgP`t37zMrCc#ol-@R%ReCD{C>e&N'
+    '<3>fF0#>cBQ)Q4^pBCSZdj&ZMRQBQTacv}cL=Q!Ua`r-Xo$$^$U_DJMP>J3+fV(<;J|)nWjDO1Vs};k+z2Nofu5I'
+    'uo?d<db3K%HP0)UzcpqgNG*Y_ia!36rEJXM(`-EyLG9h?<gRN3ZXmJ_UE`>U4K!Eq8ioQ9dD$ELah}Zb`ML@E6y0'
+    '^TQKGs43muL@c9m0iXeFr+HF_OdJmMcD&Ob#s6p|2_#pi(VJ%LNTQWN_nSF@QzwDXMs4pphcqTXTRqx(rsnSQV8L'
+    'r%$P^_43o?r|ZE{QM;#&cw@MQ`Z=;GJG7sod;LhfEls`$Q^f*NvfSu9*0+Eo0IpvKGg_#Mv93D7T*oWaHB5c3c8U'
+    'iAFJ07Xj~4ocwBd!$u+xcX;#uA(V;KZyRFjgBS?0yDLPbZdfBs-6}1%3k4nD!-w%rT;uA78omQB1QIvwuJ?<YjU?'
+    '*!3)0Ut;msedH~%O+*f&wZ=BAbwu4jjfuIUWeixiX@xcs-7hCv-KDD>ulFM^RD&x+z2wXgmLsN2YlX%F`!LC{o5^'
+    'xEYfh}11#{pNw^1vBlnzR8crbhTLVjY$zLeV#b*qsAKhfGaLH^#e?+z?de>|N9L`T0L=>+Qq99iX9uT_WZXtkyx>'
+    '>^zu0C^onJ*(Ar_+QrH9bG*ca2sv@ik*lue23WvCOJwKh=tC1XjE-#y*%RjQ-%RDgG9Q>&*dLj<Fa&b-@W5VQQFT'
+    'JaN^`-S_VHk~^nA7YUSyg|tfp)Iv9!9;InWiH0sS3Y^dGP29gc&35n}JrkcN4^`*b-Z^Y_w1A?K7?5O>9KLFp_|R'
+    'gQdbNWPeo-2e~=et9)e<`(dDWF@8qu1jy8~T!(Wp9<(AMa&|!6WCZi5<6oav@chp@ZJmCu7L+SBx_?dno1@(%CFw'
+    'pzd9{4K&tzMbsGC;>H@DuPrv_<a$xJY#QNs&P{QBt!u{pVRYR##KHSOA*Uwc?x^6<ML!BtHQx1xR9G3LRh#j{f>W'
+    'UUFu(pA8{U|pk!5*M1$JA<|XiMFQY(>5u_(?AeV9mUtXpQEY6IObZm$q5jI5~?a!C)(Ma%RHIT<A!9<w*I*TFpOu'
+    'D<c<3a%j-YP{z9emz7_`YuA$P=;n<AYeuK;Ads%HHxtb9{`B@gmXFoVh?jqn7#tF%yAkrB{eT$`Yir+GGM2Goj?X'
+    'DmT=o#cN7usi`oUhlxuu>3K$=y)6vxgmb@6KAyjFbsJU(saB=(VQn%VutzAu<8@X^XcQ`j!*$?TFVs9G+s8yXLXS'
+    '9e(yn@Y3T~8S>Mnt4@^w6~6B}vG(%r(ONrnaw;MpQ*lFe%u^|w`Fa-rd+$C$WKNpD#Bab46H6iWjR@j2>QcpF2Zf'
+    'OHi=~foL6lX8q*6+%{>cILW|*SmwQ`N2xjw$@cVwc8$chd%plC?isbM@>d>QCsj_k6wag7d=tV59Eth4OZBLMBM?'
+    'hMgqdI4>lKFXfXb^w=TsgXs3SCDxCAd9PQeiM(ODd=Dg4d$D1V>Co@?A7lc?kvPPEkqYHVUPjWbdy9@bewrYG|P2'
+    'VIF44i{N(inBwHmfiol`VALhc7aGA$lkg8z9HImjqtAj1hX&`Y1!cKBKW(2B{C6Cu39+hTO!Z-7C<;jFv7jWDCkv'
+    'NPrh<RsMs~dUsy&VpY4nL&2etQ35Bp=Du0Paohkt{bkC+NI!CiGljYt?oy0uKPn`(80+x2`v>dPdW*&1w*0qGFT3'
+    '1kZ;`JQzL}X4$PIwxxZe2~s@1jYoe7L6t?fngy2IRFOi-<ML?(d-A=A1paa;47VSch&zBATyT7Lu*cK6s?vL?y=m'
+    '4ZhS4yaxi-Acn^2_X$PpDe{0?x+U05SaS4w+px-Covfbg&<k$8WhF$W=e0I8dkKA1b`$O@<56;)#CWWowtby=Hsj'
+    '1|#n$u1MZ*l#a7Ob-okL#pv)r5&hkmZ8*5ea|X>*E$32#Jh`bK!@BxX`0S0!M(pxxd-ypOxjCWiSpsH!mB=274Kt'
+    'I_v!>?7eBrxLncNmX**MYY<uZ!Z39Y$5hY^v@;S&@iz~>l5AGv@05%DkZIze3!DYQ0kNG(=ZINfwJ8wTs>K(czJp'
+    'z+O9LCU{U=z(^yl)uovCZwy_2c`pnNi5s%qs&~`B<WLo1t21fKn^e@*dFj+%n)(q1v2?1)3xfX}uZKZ&%FhSC9(i'
+    'lW8_c#qat1nN<7miH9!-)&?xWf0lx3(+fO-4?{!eQe%^e=tRJf++zc6O6F`>;9;Ieo+0Ot&0JVf--rwk<Q^Pt&nt'
+    '#;rdaTAI=D$e&wSmBsfG1htPjhw!|9z+*T~y;iU-dBa{%#}{QXV$rfm^brY6%$MYWoRoAAzZS2SRF8*WfW+J4$zg'
+    '^p<$OH{C83~U`i^7cCRiU{HiicLDVj}>wAMDHy{%AT1#A35?O#{Bp<tg`_?5di`*IEhz3t)&m^K@<QFJDQoX7!u^'
+    '#>lT|AH_+(8UP8|_eLdE|M(9>I3&6%kJw3PEL&Ho0<SXjT?X>yYgm9(+x3zg28-MwGpb6HEoXtbn8vCwNg|vH5ts'
+    ')dl@K;Tv)~fGY=k-CcOPi*UBy3l9-hSglO?Jfu%Q;j=2(6E0GS*9-?K;Z$f?OGK*-d8sqPf8zhXjR;V1;IMheL@O'
+    '-Sw`)=L2X~{TY)Va`=I`EXi+4luM*j5R16t8|d~Bx5dMnxNzpR{Rk^-!-VhN)Gdzj;CTP(?kse_A$_{PJBVcss>h'
+    'o+J%h9UC)fQ_=D!#lUly>WO5jOma_onJl2MW~({Vtj;nV?Izcw5XrC%DqP6YtPZfC9i0bxWiXo>8@t{_$U>jnNiT'
+    '7$X)Z_33yR2m(#E-g;m)s+|ByGP&q<d)SQXbioLsz%y9(=5N;Ll{soPE-MJ0VH6dz}tcVn@454E~A^UAaE@QA-?E'
+    ';D;q*=yaC}~#Z5}oA<~|^Z0A7VZ0QRr+!ljYJObu-Jgp{2FlB)4!#=2c+n%7IwtoHe{RJGHKEgoc7x}3?0|}09R@'
+    'q6_FLVQkEJ%>*ujLP;sQG`+pOyIACxoE{1<hc4brldp;d75IYCv!N?FrJ?WVupEYE({JA+7GpzghASw!BJu$&)qQ'
+    '70*OxK4RWe1|3T(n%YW54i@*?4nFbc$$5}nOo3yZ)xzvVz}<(K%uSu{GJVV1i6EY&S4J55B4AbvOW)@;NYP|py^O'
+    'Nmc=*S_WnyyH$re^=607D8<@b1-z(U%QN`Hm^T`;`Inl-1+@W8DGSAy|_sR5ljWw!bMT$^q3U<hM!=gI;=(kP_0u'
+    '<*BQ(KEKlh-|wsts@=(q9#CU=GHJgO_&lMC{c$d4`a4l+k89tbW$aZU-KH7f-dOSC`)n3w@d`%^3N0^#`*4p#6%+'
+    'u6wB4JiCX3Kc51V<M4Pzr#d#|Q^i2|H1NMG<!T>p#V}jL|F)By0V5y@^5jZSe@M#1O$?3%@Jjg(!9FwMN)Tdq$m)'
+    '&6>^i_`idtq~4rUn0qH&CE-?TWGz-?()X^O|90VGX{IQMDwBj6n1JA-}Mvj3r5)I-Px8pphj0`Z1*neFJec&DHgD'
+    '==MU9P8~U9#Vl?qpkgNMH1e$;FMYw7vG;!{a+6G3h2u7Xl>_04qq|#aJ!Zo4sEr6yPe_%#IPsB4CO&bq-e^*7I5)'
+    'Mir4qU%1^sLMflB@sA=5??3b1M(-1nGb@b-cSMf?f>h&%0n`*e|1e;7!dA1Pu^$KLL~S=|fmj&2?0Wpa=%al~QsH'
+    'T4t+`>8(CSCjI=*WDlY1}}lkL0`$%8d+`Qc^6P0++=>XXd$6N%p{#9z<dc&QV<7PcMXQNiekJ?O6zosQJemHHJ9Z'
+    'iaD0>t{FbZ2Ob<#hV&kL3m3iPc>*EedE9gdU9tH{b0)`bCM41gT6DvOS59t(Z(}SH#S`}41O-lSsQig33uTPa5*^'
+    'Ash-H*is*3OU{m`ZMLY^w6gl~1FB*g^U>Cxn!)U_!_k^r(t42NBH~yT^P`-f&J)-&kzt__NEWIu31X{w*-VD3({='
+    '$U{$&W);13cDzgFJ6*}}-Z*5U7lEO7A3GuCuksgoNXL7G&-gU_oxAlFuFzXGd7BExuB&aO`6?8?S}n+7`>fda&Jf'
+    '&@G#fZFzvI};`Yz<MYRRl|nvv^83L<_dL`?YngSPj|NTkOKbMdzi6+q1F%g*mdSMn!k-V0}2BM2jU%CV@`_=neRA'
+    'em$Yv`0~denTJmGHfLiE|?IFySCfPk7IR8*pg^U&^B#7(7U~!rC{}c=q94cyh7ns^IGZEtv3UiR6aVzMejRauN(T'
+    'R?CGxWKHDWwtr#}5{+|UMbNp<-5xZeDT08ig>i+Q)qa>#bOS4^F!MI;#A@O#7Yvxk7)DKN*fjvJ5;j;~R;z_B5gR'
+    'eg=>ofEju2F9fkOI<6zqIk_w_J<ze1hC+HDCrKV68(raJG+`8^~+jhWnW5bg)ZR<-_9RxWm|erY~HiiA?D?%I&9='
+    'V*(@b=|2Aweb@afbJ{ZzO!9xQN1|jo?GYN}xJQUk%3kle$aldp`{;`yc{S|N#xJR5L6^TO)pZYKci?Z37_@G#9hg'
+    '#A*P~MFQnte<@}Q<C;^$EfQ6dS#EI$70QdXr~k2F5jF}zY3yc=+=il<r06@m8^>g~tjmG&Dq8>*M!?Ras^shtfXg'
+    'FfCbAn!l?`Rei&E2|rUyV3u_d!+M-P^sq<mK(A7iAsbc(}hWvWhNo>#^R>68BJZ9J*`6p*L%OPf9%q}k1#!mNlnI'
+    'xB8`xEgVKM+-A?zhClwDACzI!Y>N5Z_q<P7GU81NE!6{gb9@_6Du{s5)H^g6%9)j%(tk2d;iN2*^g`a8^k&FYa3$'
+    '3Ws!3DrHS|>C43GdmfxIukFOjiTBwRMS*1BJz{iE!DRbgxtsnuKi^*$C+J+1ztA&f!ACQHP>5dIZlpFltNnUclrh'
+    'tow?Hea#IA{U)^|8cufF(LVJD=Ew`-<jL%1+;&nj1K545LPXoO1qrMcX@Tv<-_Kgw)RM|K?xn1w<86d@*z468PsU'
+    'HR5(VW&y9@GD#54+Yr7VYE{KDr5rtc)M%X!pD442dc-54TsKmS)<$Un6Ojqxc4BAdU5V;7av%-6I<Q|;+VdZ-InV'
+    'Ms!|%eO_Z*g;<rKCQgO*JGSJ88B9}<a>w3IT-4PQ(@RwDtB#Xh?aLEou|<=0_OTtL|HHok%mT#6}py_x>*5hzw`x'
+    'cW<Ba{SWY!vVND@!&n#LlhFBNh)_`x8=>A;t-fi2UZ~1`8$BTze#yqmL`p?(T7aWUt!fW~2bZw9rYfD%mh9}WmT9'
+    'Yr<S>!q@+8Y#_j-k}QdCsxA3~;D;)r+XoyIb<Zq31z-b9jk$7dziKP0O<FDcXhFV=Rv9em51`n;upD`Cy+e*{}Dt'
+    '+Z<@f{i4SD2v%!kgIW|Zy}`aP$Zo?BJyvs7%cwMVS$>{}Hb#SpNR{$%$tC12SX{$ud(SLc_&i(6$IB*QFcUd)Gf&'
+    'hu`t8X;_xNyESvu6zjFA;T#K6Cdvdl}2d0omRinJqxE!)W`S`tX+V1_vir_S9DB+V(06tdv7?$58MkxRz|6h-VGL'
+    'P}8Z{E|1981xGuu3)9npU9;hDfzO33q(1vkAkAtH|0m^-nj%UDpa{B>p<<H=$ke)rx!mP)hDAbs0{_rDoGtlToI5'
+    '9srp?btnqNQfSBrp?Tt+2=6W9}!xX48a(v@xV+*BomV17>pEAIDIjNnDMKB5}TS-$JX-SqDw2<C(h6`x&7}*f?Z='
+    'aW45Rc#9%%rNHRkP{1q|1(o_7=rAY{^x`iW&=2#VT62gz<p>wVB$Db0qf^@Uq*I$9frHqn#iyo_uw7H){JP^Gkfm'
+    'vdAH@Rs_7OB63y6fyp+?%9%`B)1c@eAxDk^{a=m33^COoEwGip5bHfoKDM2PM;nXX+qBERpjFS4=jY|Jzp<Y@Ir|'
+    'c<KS3HgiLs2`*vT7(=RREe<K))hu%Uvr6AZ|E%5{L$?b1_zV?grY%AT*WfOU8^3!!DoMJFof)g~ZqJ_yY(cm4X5L'
+    '2lK2kBr^L&O<9uE)r<8?wsu|4CA)L?&}UIpMOhH$h1`2D$&tb>*#fP0tn$P5a!3!KhEdlTh~^wkWY^J@<FVouqrU'
+    'VPC7up3S(^hVT97(SgJSt73fVuwnxq_%?Hd_fxS)w9+29enD^x2x9$fl)TS_z*=6N6Z77zvExWH0nw8W37FhgOjq'
+    '2x!QsW<Pmo4Hm4kKqJGHr8|k$w=>%kH<&H)(n?-u$y>p@SHQWS+J7Wpe4<<jd+Es55r28(1rxkJ!Rc(E?IXJgi_s'
+    '7~_|&)l1zZ0r=(t-tb1vDgS9lei2gC@OabXJci`U)*?Y^(vTBoG95#!?JWMf0ucj^AYL-$vd+WnmsGsx_!s(HMkw'
+    'M9?Kqot3CoIg%TW)4^t3FT_9u|TE7xXi0b0*#g5vb@^Xmh?z+gX9bc3ayaYr4g`%^5-TaL@YkpvYwTCT!X!n?NY('
+    'pCKrV6<^1{wRQMf|^S-EJ7Z_G4$=f9EooL)(72R79KXlT)b%ksG{wcD8_8$*MG5xALXIRE>RU}QAKw9<a1Vjks@}'
+    '~g?o^uhVg?$9yUfbeGv(2O8+$>NxwTzqVaL|iA_z_H&BAE$bGCTK)jpYgi3_dpR1}%jnlh|8n*fd|30o*Y4wn$Mo'
+    '9qnv9QGZ@N&=pD7!?GA+6(w(Zx1=#0Ct6wlt?7pI)MCCQ92-_s8%$l_fLY97*^SFB~sJZt=uc<|v09)k!Va=Q>9+'
+    'VF2cFo<#gZzKh`uIR7o`iHvd(z@Z41`nEckuW{+5PP|+R2Og-3zvNq3W5F*O3FjePAfl?UX|x_2l#ft7!O<A1*e$'
+    'c^E*Z1`zk=Ml#fidP{`{$RFz=B{qcy%U;2hf3ZtMC0E@us<h504H<mRPZ>pMel#MgczQ$UO0eD{-CxRNk7_oM6Kr'
+    ';W)u-H+IOrmp;Z4mu=gM%FuIphD|B({5<lu+QmD5~;sp3K2j@v$eZR8UH;Qvq%i89Q!xik+*pJXC$K(KzUA`rw;5'
+    '9u%k5T=5IcEFJ48vuwWA3g!?mOEGJoZ^47|jJOx=sXZUHW#H1c^++m$+?ChI|l)oTXx}sDik9;{2#q+Cd%2aDOFU'
+    'YPk%mdhhg3Zu$2VYS3OE<EnjT4NoD>_&l8;&B$*PavcPRU-3;~;=C%{@WphmilHGnOmRr#I-EZwVyPvuEPsZC_cb'
+    'ndJO~?RfqSZSiU&g8@T^J}SPzH@#9k5MbSMreLZL>8w)KSO;^C#LaFWzg)&$dq~1L0dtll)~po?U#b*(y5)Ly(P{'
+    '}c#E83oXwA<^7inkoUwBoQ;+HA57+d3Prs%U-AOnk?xtb2ZQ<9b2WC4>7CeiP#EUEq84)S1)ler-TFZnB-w_pI94'
+    '7Y1z)Cj3{jbinw3Qb-ypof=&+g4CDv-pbe9@-0GBTUy$z~@umP((9_6c5xQFM*I=0uhjp9oUYI!Jd6Tw4k)XF2_s'
+    '!;OC>ZE3wAOqZ(+!@DH~@RvKLKKF-Lp{tW_<AL^b>;Rt_Ijon9676@lX(9SW+6R+Z<c~VUupbK+IRoeJih;S7JC%'
+    'IZCmI1tcLq`*zLO;$IzfWoe4-K<231?SOk1ng<G>61%!87AL<jwk57ljsdwf{@rKJWU0TL}lgERnh^JW1??nDg+_'
+    '_FSBiRP{a_<i#p&yodG4w{7{GS=yv-+q<TYBS4qcxI=TTS}GA%ab86ta;IYy`Nv@J-IKML)@c<Ebqf9iL{qvdYua'
+    'XVKbdodE7M|e3G*7`-w>oMx;T>pD4mL-EA;w&P=XXL$TULSc9|^{VTeCL)gHE-pcF-LW1z=61=BTFS=)$j`V_2Gf'
+    ')#n|#sQKJETDBrd9b1U`R7t+DMq%dkndoDB!3p1UI271V{1D4`1+JWJpGz=brrW@XQ%Q=;AR=XD>g=CubRK_@_PB'
+    's-uYr>Hid5D`(}W2KknWX^oJ}%Y}Gwz2o?AN=ogYE0*r+$c+Ql#21{2Ei@3j8n^s&NeeZSzhrj3e1KN1OT-&^m+n'
+    '68^T5>Uh)69IAC(}cLW$0`Z0(Y;1ulgYI4A%oy!yYEAex(TvjVX0eMvP`h;WvqGwp&{q{Njr>znHE}lm9EA3=D?R'
+    'AK^%IGwE#Rd1-FjcO8>xxYhw&cj$hN1Uo`@^8#oRi}R8f?R=TtXyI;ox6(-WgGUgd^Ownt;vE3PKk!;0!ut`B7ca'
+    'N!$VqpG1dW&!y5LfC`=D+;L9%|_dSP>ud(+d4tgA(Wmf-QKty30!1=6(5#p97)btxo|p}6wR{Y^&0*5yJxZTky_e'
+    'yxgnuUQ*HeBR;B0EwxG^;kEWZ9a4i;XNAixg4bJ1u1`oDCcBfaw3aWmkL(6M^mo08hoA0jS$MmE4#_dPPH|*tlp|'
+    'kAg&;Q#i)TnjS;>Eo+=o0vQN028u|ftxbO#_BQ(ax3hU5{71?G?r34($4*EOILTs<yy60d7)lZV?mpDf_Mhy#I%H'
+    '4o=qiRw9$Or?nGzOIN60|y15amX22VV$Sm|OExn3>6h^O#S~L^9~b1=AqRm0E99FU92gw@=ZD!ZNiDKNZ9JG@seV'
+    '^`ua3H$uRq{X~8eC*ffuXK3@zCB%Pw)98ThXZsF=>>-qE+OGFxUHgy(f~x$Ws4KE)y~&j&Qr>EL2vtbIa7>P7+Wx'
+    ')u+CPSTu%3#32ivuJC~OH@YN(WSFyZg}w^o~Ef->M}PlU+)tNQynuc37J6Mf)$MYvZSu#CqtwT;}h)k>XP-RKK0q'
+    '#R8VM3jmi?EYX7Dyhqo!6)ad9>LD%?3JpHNTh}EIdO9<=8mn+23SO>?Z*pSOL8)fkQ3mWfHTzb{V7`^jqwa>tX#l'
+    '9#8%y(t_RB`!@;d6(`;HSN3AZtl?v$f^NiMi`SKX?bY`d;Xt7x>l|EElnbPTjbJNgaiyxHu&S?O-R2ZkxKxt;8b?'
+    'XtLir0wqJ`5&M%Gy6dd4mDg>FZkXv10FW?zr$juWX{5tJb)q)H;wciJ&6x)d*jHd|08mXUIUHv|z}KZJ%6543M;9'
+    '@bb)M9TB<1#1pv{5487V-U5m!viWR)gi{UW&1cYu)%yN`zpmuG6q`&Rw7)j-LbQ#sj_HDyV~2E@h~6IsmF}&jSye'
+    '+^1?2QX{r3gJ0J~!do_3mWdxl8;xMFzhB2P+ljp5xgSx+Z>*%V+(5bMQK4x^4lF|1L+tjuQ|It%+MRPpN;|FckxN'
+    '+0)^iI7N^K;ByPI}b27{<GFE)%&44#Zh|v-_iK1LE?tvK>80N(<_Jczfpq|Sd-+nI3~#56fG8f-sdp;Xmk>`kL(I'
+    '17{lIFjV`PbFz;569c5v1YzfX&e>+9B{Gd@>%Cj7xo!*NB!)#|e2cTE1CBSQg9od1Cozyb&ltRr8awdq&e;2HZJv'
+    'a`&tt&wvf5zEUj3L0lTMdg{CN8^AQj*m6Yq$cqN#53My>HAc`A{Va`XEN#yw9YIye)S)u@hOD!sn9))Uo3hyNrl>'
+    'XDw$xUvCevZ%yX8(Yx#`LqWhy$AC#>Jf-mhr$av8bZ3Z_@@>N+I36{NNgd35w-S9G{?dSF(rmVW&9I@ZgM1nyqe@'
+    '4b_V~3+J<zNV=CU$O9uQ{19%=S(@LC8?^kFY|3BQn2{D1uvCacI*ZfG4^!}fRJUf24ZfaiN&21qY#CM#m0l+eo$k'
+    'DHrK=YEJRsy?`AW?2`ahE56DboCHXKcQJ;W6u`bJ(}PK-O@&Zf2r0gmW?KKM=wt+Axkt45hoW3BKwFs?DPhVS9z_'
+    'fES$4Z>D>JZQq<qAR9Gh`1#*TUcw?TAtp0=oP|1@Y=e7Z~#%*G-m4Oh<4(^3_UCqLAF0ogH`BLQcvEBi<qJwy;F#'
+    '^PGkW)hbM)Fjl{^KSlSNTtY7hu1h3d6Hf#xK4iQK4)hyB_Nm#yiNO10TSISrN9f-<&z&NX6yheGW?hf1c(Vv%QXs'
+    '!b3;1*;T~?{}mRL4b<s|^W9O>*N;&ld9D_9X1+|9U{hfPtSBh<MWZAE^U8^tU#hVP4YLzL-Uy+hd(Sx<083f2xh`'
+    'F4nB@yG_?gm5judi82k(srXe9_HB7yktU~!XfGXdZb&$HF#T*j{UQ#gx?lQUmO-)<LDAMzSPL#3xZF!-5V*XmXqJ'
+    '0{%}XHj4F5971XuSc2NcZ69Y4N`~j6P|GM{*mX=?_qii&TgK9SYs+G<E_jl7ckZjeD3DyR?Kp-pbVhzM=Imb6oJC'
+    'XgjKree_J4?mAWO%{$iuLQLrH<T({J7HnV(c-F|Cwnxsa)TzBEZX`L$c74ZhmTKBAFpbn|E|7SLE+GzKxX;cgUxp'
+    'm%{>@wHhc;e3e?UH_jk0}`qh<OR}7;!q25vF*}#}+i3y2Uet0AD_3dN7j0EsNlx0okfSxDlzjyO`eQ$xrM+x=p#*'
+    '$U99`T`2Noa5Xf%_Np6?(cbv71TA@X7WEh<^o(sugtIn(vu-_zE^HY-_5GW$f!gFT7o@5?v7UEYcHoAjWY^~p4DI'
+    'S~h2q4ZVfLq-eRMW*BUIF$hB*A)iM0|!=^6k+Q`j~-7rXR<qt`S`iGw0i111WvG4Z;)Vozkg)Q!uistaf^n^uxl_'
+    'z96idTXj=wlTsX&UfST!!jX!^YGpJ2j!2CFn&DM(arMjd>`;7Z`!XUywR3fPfMwRwc4eIE=z9`=|_{tiNa2<*Mx>'
+    '7$urg;d#D_MbFYS8RKfc2;-N)-w5xKh#7)HKyqO^Zm;>_m{p|bVw=7!*xxJm2X>cww%(+>2uB%5ZeoD}fkiFlcW+'
+    'chvZpmk&&uiv!LKwTnP?A@=stKSw+w#_3tMdEJ+yNzN;I;$rWr-6XH#c0TYnqnzF5<Fndjhs4K~#3-lvtlAzqtMZ'
+    'lwP-unHLnl9k%l?gg<g|V(eeF#6ZS;#WGD4b6NdxpXXs>Ku>&J@m}0R(J33hv9xk9+=W6Ek$TAx8O@l_YfgjFv+g'
+    't*p)~&xVW4Rt9^U3l<51qVt!}O$Uxe{3HU4t%yCI^PhT~V%_EV!}tRf)hBC4HS{pEXbQBQ&@BbQ>$b92At8wqsDZ'
+    'Yg&lqR`3BZ=3sXB>R9i!tYbL1g`H3UQ9*1%DEsC=Sl0T=s!xh4*sy#ID5{j*7e<a)>=I`6UFT1#R32l%d}Bk(OE)'
+    ';4r@u2MUC!IMwtyq!?Z0%!`LX+am7VNb-X@-J7i#7%_V(XtnPr>cn=OQxYfv{+YGcjEDYt#q<>M`j1Tm9cG&|FMV'
+    'bf>e|<dhxV=nd1A<o7g$j5bOyRrF!*bx&ixR)_l<iZe5>RrJ?7QmYRA%#!`kR;I=%M}%1VqaUR_q*UU}a<#b{d(^'
+    '3o#ykW7EO+q@q3N21i-yNK}II3;Nkh`(IgM2vQl-JM7b~bUL`V1pPTE(=_2M>-4sgYvBSn<N>f$b7-9QIukPnJDg'
+    'BX)ol$^Q?>zC4Y4yWQpv5920pzXp65-N@&-t+qCT*3U@BTszh72e(f&*>FlqPKx<#(hmT(!lYJNtARU!$B`@;hDZ'
+    'W7KO1Rg}V9ZYwx(yzXGCJo|uAuy}9oijbJWJn>=rIR56`Af_K^?Z?!I{ImJx`@&8Ds2dggdR5L=+sjPOF*7(>UhP'
+    '#0)4-l&e_~|*p$bnsl{=%FEQyONJ{l)^?rV2E?QNhB*<W9@j~J#zx4glT1l!GVUj=Nlw;+5*zf<MALy{f!1DIr?A'
+    'M%?Pu2jQqGtkHwxSRY33e0&N)P!?i@v0+jdQQ3T8+XbBtp9ETLwSeiH<i-{=JQX`K?E-qkk*3jIwY9`NVyRsq;Il'
+    'n(gJ0Mzl2oR~vbgKO0H$=H9u37df`^&#rX*1ChEiN3#QVx9VKU()O<BKP*##d+_a+$j(3bpe0qprDI3ozw94T2>Q'
+    'Su17fB51-@2RJCYl5vL5R2ZK)R>Ya1Sra6g{GPK-P30xQ}lNM16FB%W{CRN&Zyz&c+y2$ed`TvG2$e8+OqaKwD6{'
+    'r=h{Mf<l+Md}%u#N}$O46z>-y(0@jao+U6|GP4XK{~u;Qlwx>7KRF}_)39TD-LdPiGQ<T1yRb*2Zzl$OeD0?^zVk'
+    'i)7DsIJP4&Ii`}8(KM}DAgGDf8$j`5C;blKIqRPcZ1r6M$8lB-bFVU!Zwf@dy2JvzJK2Q4QAUj?2{)pC=+Y3&scU'
+    '{FoJnt<7@rvZzHjwmt5pdA=1Cw8b1vfaat_PkO>E8mq)9kcuOu2Vo7x+ThH-}2I$;vV7rc$17DD3ynNh(^5arNhV'
+    '$VKgwTz{Op9MiU^>GZx0*(NI3ZP589Vzk{H?zR~~w<gW!{7?#qaTGC-4=6<?(V5yJC;By-(>h;im4SI^;^fCCJLm'
+    'OT>ck?GSdZ<&<9ZRKtD>N`;nFMJ1x@r2vtX*Y1W;)tS<lX?oypn>@ARR&n07WL9N)~@A4Mm}th1xtoBclE<}KPLF'
+    '*vY(+`<@WRERf;tEn|h8l-UB#fZ=zEo_>V>>j0@UfcL!wma0`nQ-%j;$75_2Yc|tS0ZtV{3PxWbgz2U8!SG8KWVc'
+    'kCkC40jvhKDO}ag@2}**W_jXuWEie<HQM(ZrESc*X?Dj{9pMa2(krps}9E&Q?Br{1?Y6&MKsAVy;!ObywWOo3}9B'
+    'H3qW@wZ7FQZsC^1#woh@WQxuO?!udeZkO^(X+&_>8(oqUt}`b=hxg+1Rff<>~KY27Gc+>(R=#dQoZR>3-NskiZbl'
+    'NB%n40yk?fhR%NV`FKZ)go5c>RZV8B+ImxvJ<HltbXKxDNz>?|UWJrgT+;zftOzWx=vES_$AGcd$X;YKocP>QM4{'
+    'BWzcZIC#;r{dxYR`#@bP_uxC_NH+tPm()ETDl-}O?FiG>_{GDf0szcMcjI6ugX&@1=*g{&vE7X9DpF!4@t!o5c4k'
+    'xHRAf##ejoNnSqyIJI|jI>aPL6daHHd2>p2TolHFepYx$*(3uVlk6;Ghi>A!dL1me0LaQhJ|$Kc8;`#1yz4hj{LC'
+    'J^1N__W-W0pN>6($f%*CwN}I&S!B)koODLSqVgWP(=qc)5Wko&<i1YqBgp&=l=?nQ&F^&Qxb|O{TKOhUBB7Ja63`'
+    'omdHzu5Q_rX~e-)H^q>h+*hGjYv2ZxDT&aJ@NE`DhrA1dC8a+^czklgCauKq4Zn7saaX4THRUP#V~XxgXh~In%4B'
+    '5dk0;Xfm-*OxFpuRrph57br%0ADtcXg3cIhO7|P!uxOg&F4hOGSK!3dKvZ@3cN@8drHS`FJ@*PwV_j~_M;%&gu}j'
+    'WC9;>@Z`bs&z$hkqbVo?%!_+@?R8*69(y<PM+5?PaK0<sKdlA=XLmSu_B*~=R!<vtr-KvH_YxM`z&$HfMQrZrYsO'
+    'slt#<<M^J8=C412k2eL&xE~bAr<+KLr&|<1aLV~XKhU14xA}KGon53aVCu&E5kGi(kdhosb;mkG-rHzK+%iYB~2#'
+    'zl8hG@5&|gz9Qy8Z(~NpzHStPQCWf;piTy!#ZrW6HgoivK+w;Z9$#w_3?PjLe$<!j+Mxi`Cyho#B?E9F;iC<So$5'
+    'oj?N@DHp42jNZZgaD2++;z3#$2Z?$*|DT0K_$BA5kh1k-;>O{YYxc^iXX2wADdLQ5Q@0yJOKy5%-S-buy^ZD$CeD'
+    'n?21GIXOe^V(+KxW4TSNXdyPDxKgnJ-I{SWQqYZ<1c8;P$PS1Cd-at<h^Z!|vd{cF%&WI|4SjYGUj6b`%1XCA*%l'
+    '4O9!UPLjI0qWvTi`L!v%`O&@G9b^Znx8SyVK@g2_yaqTnS!tC>>}wYSNP%qKl9z?Difv>1M9;Q%uloyhs^VXEJZ('
+    'Vc{bm@&V$Z#57$OJAHfc~bxGEx=^~fnzc^GaL2nM2f~&Ziy>v!0s`DT$V4JUIR|rJW;`+bH^Zi?o96VYPbg&I4VD'
+    'V*6P1Lr&^RXmpg6978FIaBa#EtUHA<`-UE%}+lzwbJ3?aR$sb(<^!`$xM3u`KKUiuhTIN(V!Tc130FVI$(>%$$7l'
+    'jX^Edld7!gLcvm*<|yd9wQp@Xi`y@91HPemL`7R*g4$eR_%<!FV}w2Zl;w@J;8@a$110`D38tYg|+&2er1dC1ua8'
+    'O06iu880ZPkpvHxe<nMT6>@q}G$&_bd>Y6R_9-Ic9WK;Vj`+-*z$m>v&j%$-nej=aa?pJ`SY^6&h{ALR_23P_X5a'
+    'GJRje8y^NqDMdi15SVN5~4>v`Nf(4_q`DK&Ba|9yXF0!AJBlXS@XE~;i__$vW71W$CAH>lKvkM<1RSlkWL0AmVsa'
+    'mL6-tw1q{W*2|}<rYD?j>54!k;Awi5Ad1KZczJu1Q3^jA_s>;F<&QEs;XY*pX53q#pdyNBZlYY?_s9h&&qtut4|0'
+    '7QXtqTpQn5AQ7xD>o2iO4TW&Dt`K-SFABfa>45K@uOXrVuGh}o20U5<!%sSv0@ZsOY2q`r!h+3zWze~3u9TiN>YR'
+    'zvUY}qT^n|MLLyieO>0QT_MGOz6+S==2?8HY#UTZUm0`K<OgGom4lSctVwv<oBC=3!w@fz?Fu%Y##bE-bGzbhty&'
+    '&R#?TljDYw`ktgU#r)t}{>RMezMn>-0~E1Rheu@_ytGj?kdK(;>w<ZE!~=wJYL7tAE=$*$vXNtxJxJvH{H>!#3;r'
+    'LlRS#b0E0#V&KGhO)$Z(@6u0WNtAg}<FaL<6}LKf!+3PhVClfN&trR~%(ZO%yn6<-<8(Iw=hiLL`L-NmTaBAp-SQ'
+    'pKldo2PH$20Faqz^!Y&;-E{TR#M7c)Uf>uKh?hcm4lB++!zKNE{+CxQb(*2APvO--pAO3R^%Wd6MtT5C|a0q_q$^'
+    'NJm4Iv%$M58sHoiABO|h~#4F!36c1+lm^>5?K3xQGICuVCWvopGCbd}mi`uPi6D>b<$qHB41T2g3T-VJxFz@K3jp'
+    'eD5FAQkCTa^s)%>E6KDn-wQmNXniQ!_BV4ofij;}~&{M6U3V7SBk`Y4BeG$sH8|7u`X%+qA!k0?uq){dS{`$9Zk$'
+    '=Hr1NP_d7@+M$<2k7#R{CEq*5N)clKlJ36sQ}nKuumtbyZ(^xX0sjHK$mvvPMYlvr)wwn4vhfB_43S9r<p-EC&y#'
+    'q*gzin9u&)e4*KN2&xX7_~<$>9d<%2MrqG87ePh~K_m}LxdMNxX##^i2?oJAlsz}Y@%h{$~Ihf%^N@8_b#A;~uwb'
+    'zkBK&g)yOIrPQWYvm^gr`$K8-s1eb+xl46D+!5<@b^G8lU`4Sv`-eKYLDKNH^PA~B#wCwO^*9A;>|6Fe6?3a=8&<'
+    'K!$rg2r0USOz2uAWCQ;5uDH9QELHsmIW&JHyM$~*1jrI7lvNDg!aY$+9tUkkSfD|v+J@42YTHTuZAuQQcJ_?jIAo'
+    'U0<RbsMu+d-E;=HtV?B0@NXF+k{K2<X|p5E6RfW)d>HYd&aR$Ob4TvlT()l6CKq>(05@RokH3N>JmMX0=Eby7BKn'
+    '0s0Qwfp9(FK`lshWL6s;Ag5lc^cy}V3u}$^L2yGB0`WZCpME5~%k;sYQ!xwwxJn|#jy7$f5%XmGLs0cx`*up6kB5'
+    '+C8gTz;IX`=DI{bYjfl4@@ZiE@~nn~*liEf><ck9A07{4UM%T%&})x%#uU=6F%>|}4Cz@QEzX6g-QB)c-Q=sG25d'
+    'Yk01E<;7elhBF&&>h&D^?)_L0RP}|5+E241|$|gf@GeX&xwBt`@lVPhgJ4m_lKpU`zMX<(EtinsZ%9Poe)?O>bio'
+    'iUhy9Qmo-D@d&UB))G5a=uIlUCukhmWp#8(h1>VnVOAtYk=KDr(94QmBrt1)GXwDW0R$Ak0s{C@^=086{%*|}Tb|'
+    '0*eJtqEp%@zG!|DGW8h;l}jx3W0}s)}Bqk)tM+BVBtiFMVcl=eeQaY7Rk0f&=6zo!Qu|7QaP0t&|BF3!$Er>2u|D'
+    '{oELNG1>dG2CRxDUl)%w+Os;tIcCeRe;1==GA0%JLH~a+M5qDM=uXK-cohxXlAQs-)^3&X+;b1!ZFaWz33nPs!63'
+    'M<&Wp|v>+-5cy;0;xVU7$rb;UJM0I*rYp?bqtwT6p8RTOPn<#9?skB^Q|{YA1lf=tE#b#GYk_ZP<aH2-Z9<#lfJ#'
+    'KHsq84+Ud$GT~~EAjsU`NNMfRmj#KRMTR0+*dBbBDP2!6fAtf>-)goMLgMB&|U*IwmgHXG@~Z#K7r61kGUd6#tMY'
+    'iNRfF%9y1ltIft5$C-Ds-M9<^=UHxKDVTw7^pY34G6`51%p?WpICSt<(^TA4C{3KFGJ5(gIXv?zTtrkd!+qLXqC9'
+    '_W`t_4CKdJ6m?{@}?quNcN3H6uw_L1)XC$e8oJ;N-}@;#dD6%?Ei^pw%w7Fge`{VYw26Qp<lZ2_*In{VK*6()I2E'
+    'a!%%{A42R~ctNHy0B<V^j6b@$F8qJiJ&VvZ@ei_c)~`1^TwGp1oF^YNb#aYZ30_S|(3luufw4zyz@bWKvMnXRo+9'
+    ')pB>>jxSw=N@sFaw-mv7L+dRxdTtJUq$ThbS4a*vK2J6R*F^9}Fa8j4v;0m`EYW*=|u9|JZ>;Y)?*eWS%vv^&`lo'
+    'KwlfeYiVR?w3XgFr7)dFhQ2Uc6S~g9ozuz%<6b&9|R-%xAKZ`FV9MmC?veps|>i}zS0{JZ5b_H-t&Rs5x(ZHLa|K'
+    'EaPI-otqZ@m=eAA2nVGlXqU+mxDVU@$sp=SWf<~q)7(j_KrdOE4l;Gsnyf$=i9~4(1S?%T9O)75~4*?l0Y4B0JU9'
+    'E9`*)-;>ro93S!J}pBs%U+I?K9}|q@t&stmq_C_d#|}3R@(n;|2WRh|E|AgRA)BOFj7dgKHF499mCaJ6$ICSvHXa'
+    'E-$yYkYp)fe%7AW8-dbaBny{huMgisXUpn|E(R}o*w6{Z$jH;2y4-;xj6q~L_79~=Xf6l}iumVU($RhgjV<KH5;z'
+    'PwMc1JIii1RI*FUu0@x2e*Un<Kady@D#u1ULDbqYfw)_B<kVz-y^tM7$jpY}rjAfEpsnROQP2cGINZJy-%-F_rP='
+    'pQO3vW?XFV5!F|lTCr~mwB|>A%5iI&pdqtXnR$F&m9W$5i{danTiZklOLULW*8T??*?tVu1Yh6aOtty;`5OVwri('
+    'Xo@Leb>9B)dJUyx{dMi*w3^$SvM}Z*re5rD;=s{F!C6<ICz=K^qsR~07I*{Qy1km>qf5yNkKE~0jf?^g`YbJJR&N'
+    '6-qnxfI+l4HzPn&5!sK^;Cb;;pmr5pDS~iyJzM=^?x@{GTsDnLJ}DI0rjGVPy04yLGC+9VZt(L;TfhmH#ggg$8fI'
+    'eHonNVs{K)Fe6<fp1Wzp+mZGxpAC<4Br?L-OY&&-Bwf#B>+X16cTt-K(cS`G(lQ|?^+jtkG`A*ne>u7#E3K3Wk=A'
+    'W%XJUazXPv}p@BhET7Djdj&`{bGkvwS_7xyS-^C7HTH;aMIwlU-$9K;}gPQOfvy$Vaz&3(@dtJTX?6p}#mxZ39pF'
+    '$qb*lq`3V33bsS21?{}>H8;HP@Yj0_F*`Gytb*z7-k`2b7XbTIl;C%O%GrU??D0TsuEW!A4xCyr>k{6w{%MMJKYa'
+    'Y`X{9^Bx!eQI0E>K{cL#zFdsjJ;qKKeV34lZOtm&-{tho$c3ksdKfVF#`y79|;rlP^AzWFbI7moA#22iC@F}-8)~'
+    'Jn0rQj0G_u;WS8UX$sx@k|rtpYLTD_66zZ|=>Y<o+<lM6fy$Z!<;9e$Xv$wvEwO&-r%HF#s?GN-*+j6`~YE5;Vc?'
+    'h+Bs%QuiX2(II|#w@IS~*DikmC4l0K{wnyKh?^Cgd<ZwxvOHf=2ZvUMB?Cj;E}NOQIw7~S2N)9>r3DJ6R9_M9E2P'
+    '1(?BU$*^ofvIXkm1$PshxxC?t}yLCH9V_uE+jF8VG@+iplO6eZ#HxgY2BP`JrSGoU-B$bAfDV8qIw!3OQeYwXs(b'
+    'gy?kl&)86!4i{Dxl8dl3NOj0ZY8M=L`l>>K)RY!4ZHM`YZ`hC_0}ayMg;OgPhzf<9X}O*AmYXVj%j^=R}J#alaaV'
+    'j>K+AY+O^!8_Cj#;5P-p0^LP#V@d_LxmWpo>^<mCiC3m{Jc^9-7+ohDK_3OwZ=|7$fjQ<>2a_n+!Qwu0QoEv<Y5B'
+    'aZO;qb9i<*wkNFaI+WlPiFTS(?0YO-n73KyQ^(-0+ZSy8%<K6u~CX=(DRE{dy%AZwq3XqKUlM5r%_opds|=vUz*#'
+    'onNm$e4WjtW0pf}X8Q>BeZ7SmIXW($q;=G28fV_avjdR@;K#fnK`VwXvp`Hq#RqVJW|R`DYuMIb{NdlJ@L@9EMA}'
+    'aJMk~w4rw!Tn4Z5rL4IlpjAI)Q^k^<U;8Ew>Vd&lgb_Ekrzcs1JF9U4YcE->`m{Cm4#qF5pPP0Gmn@UKvPiDm>}d'
+    '`87uQ(2~4@iqW8A6%IdE!iv$H5{T7v<Yig=~$=DDJ}`Px1@CUoN>d7wWGruHml)CpOczrWJ^9wh;?$jB#CjxQlaR'
+    'jWq|%oL&Fj>SfhVStbJ$#b<)Z(v}o*jMz;+9Dnfnk3VWF>omXalhiJRDk<+8b@5@!fHhW-8Fw#(DxQIZz2kp)NFQ'
+    'GHYV#$`&UGCvE&o|0C@+nWskwIc@SKvl!lloe(zT*exZj%!!mQRv0a7FZG5vOhCp0zaN8`dyk`<KD=*^&e&r&2W`'
+    'NZ^|)2TnX}VdE*ChWvfY*@iDOqE=lnQphn2y1NZNoW^@SH}tN#cIm<@(r#{Ch@+xEn`_u;AUZD31&+|B?1-l8H8n'
+    'l6qME-pCDMy77Zo6qHsC1?PRZLufqrraeI;a05X=m~kxcaBexr$bedW}4Ve`!W@@1TvYWO+{)C&>r)_aR7{R#8O_'
+    '_O&lM8|;<Y(&T8hCYDmP;rl<ZhdRh<giuBHk;7nYBU1ce=A}vKs8%%wm~|j>m;y|C*U8irQ*6EetXC^!>l7avfxN'
+    'Q386`kRg&Hk&yxu|{#YF_`c%{^b}j@t0Vg~AWE0|}XLDgMzENUDeIWjaKMna4f*LMA;3N02w^5XGN;o29@~+r8DP'
+    'bczd`!F|t<{wpdeOSVd^7~z)iYMMeUd($8AGivlP+)-3Dw}R0O`<S)?eB)#p10AY`m)ovfwfk+{f1mIX}-(0l(v9'
+    '{*h|qk;VDKdmB;`aK+@XNTK_VWtVf-M#`>{TEyWP4sKK(>jAyw6INh&FBO{iu#rsT<c8{-THPTbIy$7JIYP{3R!i'
+    'K2nzeV-t*{)gfD%uv2jb}eO#BkLbj0&XrEWY7)_&?9b@-42%!Khj;8FS)BRk*d68Be#UOj4lWfHE1)`H_&*P|<jG'
+    'Yu|t>F}*Q_f{9Y3(?q!xrIRFgO9)+|LewoqpyUe@ymGbsA<RGT<L$j+3;-irJaR8e&lab+TV;N5quEtE!4_x{MXv'
+    'H1L%O|dO?VZBtgZZ+0jLp2A!N)Y`$*z!2NMZY*(Zbz}mJInUE=$R7hGrblLL2DOfRTAA}_`b8xdw05tr=Bxjbwk('
+    'NPNaPJ9N-Pr4m2e8Wq#4%N-;T3r%?=CYIiOr`+(-nvRZAU%A;`7qlSc_88mD6cVe8WE~(exrQ$D|I?##K-7g|COI'
+    'yA@Q|KxANBU`^VDZ1FIq`R)6Z9UWQeQQD@3=fZF|5hxeSf^ip}B46wdI8$L6;Yi7GY3uXj7OU4s{;X$4+anCWt9{'
+    '_?%M0HD7lQQxYMg*Gig8dFR4DdWw*4lVHC-{c<*e85Akx}&_BYs+fUdSwQOke|_X;%-*L{FJavBtUu|D*FTaF`&O'
+    'pecr!)&hCjMK9sUJox07kRt4#g1!e61X*_l6e}<Kk8Cm<42J2X#Vsi&x%PD^m(!Wm>wAw81yB94;_u9SMHH~%2z3'
+    '$pHl~Jf@5znc*<j!P&7I`b!Cz{2$LbLV%&OK(5(Yw-lk#ZXHatU>+7jSOZXSr)`p+Nkd@T{IF|Lfjy4k+ONO#zN9'
+    ';imc|I=k{l@JDjNtpJ=H}LYD9PBQIq3q4oLNHOkb}mfAEwR<xZ}|a8AB@5TI`O68=DO8Y&uK@)EYimoarFM0q^*b'
+    'CaCM6ax*F5Rb(7gX|(Reg%&HfJr#9z=;ZIBs!29oEW+^7Imy=FjVsF3Qh^uAJm1-`elS-?WQEz*Iw-NY$XPOZjVF'
+    'J=CS4CPhrq0tr6%GJ?E#!8&AW~4>>?IcHS$Bn`1sYRL(?oj8=SZT*~y!UqQ^>J(rU39PZ5I-tnKmrQq@tO;39|ag'
+    'F$O0@${~t=v~pd97t(<w<PE4qy+Y9Xu%L7u?<o^w<as28VxCh&8m+RKUDT-a9ihzA7U949;O>8NdsW}o4o17Tqie'
+    'u#`fQRatnfnRKi5~r~Q0vuu|PDKvG_HErYbstFw7uzai|8jVr*pb4TAxyJc%YzzPLwb+BPF7B}<#J@H*LOkgLLJ5'
+    'U`;-+_>jT#HDE@eR|b2_s;%Ab2%tBwj%`)Oto2G@u=xjxZ135dcoF_<{d6e^C1qVInQf&v=>872g@l6cZ|B0vFuU'
+    '6lv_ez{6B}_Y7hW@EYXRA--jCQ{b>Y^#}j&-}QMjgamc91hr>!(C{qxLgwQxj)b=1ev8Pyo>s|P;jLkrSQ>t1(5u'
+    'nKyq5zci9diKShHwrEAYxpm66Y!pAVS_yk~*ljKV)QdF&vuuH-Suj{&6ut4|`#t;S^H3%kTFbc(20vGf_lql-p)2'
+    'YOV>>|c}BRwlaG!4ud|?rt<<Gbc`}nDMyM)4T$>d}6O5y@<<B7>fsBd*K%<{{mtVb^5*A+`%Lcah$_XabS@_3-=c'
+    '-!85s~wZThti(ZJo*)pbBjc5)jSAHrA35LGQLAa+ut1!ag#a@4uM62r!JLS<7ZNBa;%mP~f+sOjluw{EnMG_8O01'
+    'T_P=rv1TIiD!C&A+Kpk%o-Sz^$Q*DAMDprSk9{QtZsNexZ2*S(kxLys7C*4A{w`lYg?&x`j3zuSpAnr!notr9H{*'
+    '@YZ$zyeVz-$LMx-x(Zv37ApdBhk^ahZH-~HBu7p=$S)u=!186um%}(8bZe<uS29Tc>^P2awe+UNNg@3{%j&Lm%*R'
+    '*1g)HW~&-uoBVrxfM=^`gvyxQza@NK4yKA1{kCBXJP5856^C{JAShw6A>Wo}ESS16tgDeW6d-8U`MK>L{*_PZ1sI'
+    '}fK~B><dT^f9EFI)@4}6gs!Qb#?dB*ew~z4HIr^V&WId+|p*JT|pwDWJ!{pijp<JwwXe0oNVy8Zje;Wt=ICGpmyv'
+    'p6B^tPS(!9KmKJ-WQ#eN^_1%D20?EE!6m&UFvdPaGRSdghg}n920hz+`Q@hFzkX{C|hbqkQm#};g-&@dN_Ln>f67'
+    'Zx}eq_1+wuttB`MJ1q3AuAxU79%Yg=c(R@Q(VV<>kkR-v5$&8_4Bx%G9({RS|PRMBFzl4~)HN33m>bpHPisbQm;v'
+    '5P)NvKS@)PEJ1wNpVJP@T}xN08&V9WZqJR2!GssJwb5G@i?K!i8o#}kzJl7%D9AFJhhB5I<2%njBgAtdO_je!M|$'
+    'qdB)4E#$>|<aK2qphX{vDt7KZMj`Y}jN$>s{+arYG!bML|jurTS?bziL{fw5XQ`j^a+XxIzFB$d%EgoJ`G38-_Z&'
+    '#0L=^hFLOAj0$(-=$s(!Lq8E%>u*tM9mHHRWjFMs6CAoz4s+k_ky^(RX<HBe0mPgJ8S+$q;A96k58gl6a_y7LPf|'
+    'Xr1eq|O|9yRkm`cU(TtnJszOO(C4+vM6?9BbDid&}q2po03$=8M%Sj5aJ$LI9=Dxy|L;XfvsYS4%l258a$%|arep'
+    'ScMa9qpQOUf;Q3821RRT=p%ks*~*JRTA$q~ChsoRubT{Pm{ao%TF(^N%4vUzP@0%o&v9JU-*vRMO;O+-A3bPgQSp'
+    'TB}>C+|dSF188g-A(G$Z8+l^AUXH|XDy`C|beZz*&WaeoiJj7_u)kl!_aaIXDU`f4*fZnD#>#T#U<o4E_*9^TJcY'
+    '-$?bGqXX~{tg5|bmpw2=dUL7E`=@Iht>Xo%O7<;`%bM~+@H9v?j2{tfwUv#Ha#S{lt85eIGt(HA(o-d#OekYWwnN'
+    '|ulaYxDkm_??z78?4HnI(}j~u;VzIoFg%-4?KVy%u0;@>Jo`U7wu_lwV(y%gf-TBI^V#KFPdp<!*dWz2NB#OB*(v'
+    'c&aA(--5fRCg~hLqISE~;hU9?(N3v2Od_Y;1%50!<^--JSs6<gW@lB@oVV$(^tp@U(Z#;nDAlQfqv#^tllfKn#)H'
+    'NCixLqbIp8CVyWlJp@^X5ehk01E}Bhj3f8alj?8m1Xds3tz`xhpxtSin=FytC+Cmu6bCQD<86=ONYTo!61xymZCS'
+    'nRYNP>&f5<9#o~fCE+TcI|EpBMZ|uF5;;2(#o&j(C;S_QT>E*z(rI<hC(_yD_(iGi#lA8(6{gqnDXqamUU1hXZO1'
+    '1Lk8o$q+6p_&+Au^cgLX=Ti8SK!HHt=d$ICoh=~jr}UxwKdRos1GNY7v-|G#uo8Q2_=G*7#}cKm1h0GJnQn3^5R2'
+    '#XD+i+DXX1vQ5lNxbj4U@T4*|K7VUW$jlBxlBTJ2$@K=sZa*Y;*UtstytWSQKoR8@m?M1ty;Cp^TkJ7<2&MR5TN7'
+    'yxxDsx^sR>te4_Cs@dIXqP{Lt+C#CWQgy7#)a;=G)BNWt|GCC>zL_(zQCp*b9HHVofnu)>HQH6Ds#d|45b^e^EfN'
+    'tbR@Dq3*=6@$2@gyiNY80wIGdryg*~4R;FX}0YkE+=0B2zdx^5imMJ1uRG?2pQJ64k@5J{FppI3nqqDDW6V(sJ{&'
+    '68iWs;3Vn^3_wxlJQS%;e$vmFt4NUC>_@wWj#zQr&MJ}b*U}|mLMRBTRo*3`u`VK9;6ig=>{Z~t-<=&(Vxp3Rmyo'
+    'UQ9dg!+d8=wqiA3T4WZrF9Ge)|@=j>6v){cUj%<*2F3~oZuv3!9(?D6_2rQM|XY*u84s@Wmq%0j%Fts$9>>TL?p;'
+    'Q^}SO^crAe3|TBGAq>vXu6AI2+}vzXO+0WOBRB}8TPQln53AWTHgNQMXT-)MKK;j5+L#i^k0Lv;lk!BTRyV8R3p;'
+    'X%Cax@?F0v(S4wn46Kn2G&~V+}fAVvbSR~}VDRboT6i@5J3Asgq6Ak%Fnl80?OOK9J`T$p`(<EF#OwhfqSbZll+?'
+    '=c?KquM-8-pWXdK{DCeASk4XN8yr5Fhub?R>C#_k981lOw22w`2KUsI-$<6r{s!5Z~JRp<RiMaDn6N-_)O@+?UYv'
+    'Ojg%Gkm&W-&bkJ8m+G5MkbY0!5hS9y#5$7X59?p6ZJK4tI*A!fgr4#OY`oE2TLBvS8IbHXfy+jcAX=Wi4_2CY$J&'
+    '|?2G&>r8$rjTXS*FJJbnMVH1|%YYtulEDF5HfxA|M8`7pb2pTX{&5N54J?F=t3Vyixz9HZ!>j{5j_3@gBfP!%#<q'
+    'cKnqzfc{av*Ct;2FQwnf87*_bMB^SohE**GwX|Sj(Ing5(Jm-53p4Q!h2(ICv-SdM;`nMDJsj_DQ)E}W6bv9fapn'
+    'GbWOPwXOo%=6o&PkKtrpzd-Fo@NRCLHb9dG!fHJ%=z(`|n)jBm4btWGC1OSRH3Y3!O1a&?MrqIs~g`t;*nIS)YQ3'
+    'Arko^R()wW6t01P#!SqM9do>7-x(C*nmgDbnDyjXK6xsm<mAI8Srcnu<QEF8{LQl^UF}asevHNyB{@Kk|EO#zlM6'
+    '<^6H(tB=3($R$cPdl(0Le49Lhnw#?8u1GS$zznm_o-OFPxRls8k!Vlw^W<1h1dnXWR>Xyp(iI3uhabpJx1>a!s+B'
+    'vpbSjvfw?(d~o#SD6pv^`97Jej)Ltu@C<JGq@5MCruxrNWLpbb5M92HKaETp~v#(naX6%w^0${Su~RIvRK&3|^lT'
+    'Ct2Qjy~0tn*F@BckecaSMS~3s?ejt<>!`eZTD+Uxb8O+2LB6ZoglFH1f4`;bE8Yu7wf~PY<AqL#8}QfiT>fKLqbM'
+    'stt2p?E)Lhb&oWJcGrET<nQn4C5DRp?3wjq0X|<Fpu!Egd_BgBAxjYWN+xl1k(G{c?&&=hU<d}#NiR|`RP)XXX!P'
+    '#oe@B=>WE`fB}7&v(U3rm`G>!A6-$uWw-J-$*2Ed2(DVLxsI%+;tp{Z)s1Jo?eBT1;a(DJ*6Wa1=h^=c=6%oi6lV'
+    'yqi7wg|mJ3wN{ku5^!-v0_4Lbg;;S-gdr)fMP`TOQPS+hS-$K~Jr;p?6fUmVZ%LK6-&s8Q&qb;|w*vTaW$w$W#Il'
+    '6Mbk?#s%B!`G89fGf%XkX)58*wA&RM!vji?O@mX~Q@n~{rT3JDX-z6tq65Ka5dS8}Ds#s`_D5p2wWsZ0(@-*nIuz'
+    'Th0a1fJ<pQuouF`E^KloIiTZl5;^{$)J+r)PVGbaeaie-y1;Ns=_D`XANje(Z-1_NVZ9I*Z)mTYTG5e*OU#~uPbS'
+    'TF<c!W81KU(F!fw2MJ3i=oa$ptLAVJZ>uu~yCP~z}wP!yE2)Ctf`^zf^=?q`JIGz#s_#oBT>J`n)VzC+YoFs-~hN'
+    '65DUunZ|m42P)<Vo$#0-{U`_Dvj&4Jyg)ztiNPz9^gU7@@W>l66&Ab5?078qY=r_uDBgp-Z!PMJSJO36_hMW*-qf'
+    'T?{<3;7Mb@Pj63ZkwZR3=$hv$_nsSFOIdSW*1g+{W`^Q(TeX<dL9!x&am<&G4_SGqR5j*WJlDA;g~ys0N2%jct`6'
+    'OH#n$S+TnXQ4#Y5%2t~sIasBs1|hJFAPClC6Kz;);aN0xvM6kL?ewRz=A7;)My4riaG=HcwCMOv_trA%1D8cfUma'
+    'j<6NyA)KrbQ!p>XVs*4|5jl$xVZPQ;_-1-aF$!WHH}E4r6smqu~&;bX9>%oPH^z2WOdm4fw-Nz`pr@7t790PX`a)'
+    ';7z3xZqzGP^VsJ)RI;5mcbG1{2^pib?r1x8v6O(oW{|b7y2XUxx?Lw~KnsTeWbwo%Uf?p`3X9%?~FUl}P0njpU>{'
+    'Cz+-Z?Nbir%nX$t;(&31k-oHDJ$u*kTWKO>!i;-`Z<2In4vo>lM<fVNq{(q5oK(325%I|0Txo_~5rVkr43Wi9?Ip'
+    '>P=c$ZBt33EaePC_6tEY9O@Ycjsi=5J+EmIeWLjCG}l*)UmP~5_yu~QZpO!-qHwGPSi9qpPLVB{I4+WRNdy-$U&~'
+    '5|mIQ?hRBTL#p~%?iVyfPa=ZAs38x-|&efkL%I2L|eqMeX?nj%g>P_qQrrwldr;w3kgmWlM}x|buYT&$L8@l&#lO'
+    '%2H=i{j_&apm7=S5@mH4nQPCr1_7*%x)=65mBqZZo^GDPb{9`E_Y<Uq%TxpHq-<j)tQ#BaZIr(<Ohj7v0RaD@DW('
+    'zyd@RGj=jlEfJtMk!g)?AUiUm!CztFgN_U6nN-)wgyXy$w(vvqt%PNxc`QYVu3GW#QE<mg$N|>&r;}tvUzP`b#j^'
+    'a}JJAdE$cs{7*Yq!N#*RswGBH24$e3=aMEgnU0*eZe#)uJ%|?vqFsJNX#MkHGy;ll&d3+od~rt0QMa;&a{%<rReQ'
+    'QT}_HYYw*xAt2QtFG?PualFje0<6(<)$Fe9(B>sTfsmRskXVo=<Q1E@0FGh+BZs9~^ugL+g82trKa%YfyRl6J$|)'
+    'z$53{Lh{}LSQ9ffU_0oM2$v|SSA?rF#oZg3v9I{F;<S5^*M0-IH~MLK*MsO){Oci2C>NjK6TFqW@U6yH(x1JB&N*'
+    'b(1tvdVWZs$GAaL@F_O2=J!lX)y#dS9MR>L-Mwh%P|w?_1gMbp=WFDns|ZV#43vhFk~?#jathv!Jo9dA%>a3nIP='
+    'ma%BtM3F^P;>&aOBnd1n%P?aVLPkqWm{SP07W6wgz*_C>i7u-_igZEr~Nv)bWV7i=JMZoSe`!{~gss|1y2$D2(zs'
+    'Y+=#ejT8f12i{--eMH^Wk+~)$V712vE7L#ndO*;mfeQ`fz%mNInmHv3>!<F?}^0E|n?)l_-opjHk)UYLSG^@Er>_'
+    '7JG>C%_QrJvOWn!U0Eu*nfAHHr9e6SMI}ZqW$`_1t*@x7Y9dgMmx6r2*<ybHWx=yV!KNGS70+}DSNu%MyE%rCVxI'
+    '?C(mbr-cZk-YDVeifKRnCLvYHFMPu_elB}(qR4p1MCizFZcS6tKNUD6NfneC7z0*YD{v%)0sj`u$CYLmNvLe<n0f'
+    'Vvd51M@|AhkWZ$=0xDnV_!bEuUM}I!K>cokdwvWQLV2e->A3E{VXl8uzD4a=s*isVBp4|S)aICMVb4KY9;nT>uCB'
+    'SUR!g{s<n-D-OE~w*0}Yn`nF!v*Nj68O~41WGArS9vr?S}A_j5)ch^C_;<XQd$T9xPwc%lfCA7;G7NX1|Y7`1Fl!'
+    'O^Hxv)k!9&Gu#5Hg$ggbQ{1FAx4oVNlMJ>GSaEs9?1?HjHnUKL9dIRd**ZCJH)*Fbw>JXnni~F7HifvY1SXRx3sL'
+    'S~8J_Rtzmw^AXjoM{Us4O^~<_1ak=QJkv9L?|%<7v(F1Z)j-ke)??*+Zut63+Idl8u=<}7q{!;=1rp+_*oVil#$r'
+    '>9AqFiIs$|k}oy&~O$DM`X+S7LjL)PGf)ZAAZoK^q7K1-(c6mo42RwOL;)!FA|ufC00qgNV4Y~T8h3@q_mo`d6;='
+    'tDXILNwx)lr%!ix=f`5&+V~)c~Esi**faylB8M1Y`JTI@-SVi-S3G@lqWv?P+9;N-$}3&TIYL89PD%hCo_<ZwZAg'
+    ';odLl=!08|)m@GBFf25YlMyp*3?p?&75`=BTVU1bm@r=;$TYS#Om%wHDyFg=dCKt-apzG=sdysQ{kbMM$>JXy$vp'
+    '&K@474=sX5%w6jR^bY3sc23R;yov>>UfoBQK<QdJsBiAFrfc>JP@buWqo+gZ;QrfP(*YhP4zk!V*ld>-C`7TH3%k'
+    'r2V;Vo-tS=5EH#dj&P+^YxZK0-T6RZlqqQ>4M<7+gQ^V)rAtW&>n)g2r*e=+ja`k<<$J5OxaPC8`wI(zcf5_EMU_'
+    '%OWOJty?sL0&d@Gz5@W3h>f7?P+V}V$*i9x^aIQVM~j-Z}sXPq%i9|_<V(QbG^;<U|<#F5}@O6Ttx)e}wCmQ%tuQ'
+    '(<e4p;;yA?bps2%_*Sl{{!*&EsFkFpt0K)6&nRP$T94{!)oGZ=JC-Sm4ch6DsZNFrP8o5j{!c~YnIxb-$W)hvu0j'
+    '2ub_$rMAl#d&3{5*Z+{65<O>Uz;tk7=SZO>UljYtPzvIY#x;k^m2oA8@rv%E2C-Y4}qwE_nw=`f9Km$NXiaQ`3kf'
+    'l*#)82QM&5NPrJs_In_6{@FSW-`}6H9TncU2YauwHq!P2k?_Vz{}u6D!neuko5p6AJ%U^z>;x3{;d(8o1cq8^xOq'
+    'H88N=-0hCdHK|pP@(3aUarZkiaVF<G<9l)WyL042vGQbm>i5(u1}^bUbFTDTi#oXtZSR812|Yvrld+HB)o4`l(>2'
+    '7ltW5>kwtj1pVczHj^lkkDA1dehdf_*!&Q5=$D9D!XLJy{XpfC+)v|-Ew=Oh=f9v;)ax(>_kw}gG&rQE7(C%2W~s'
+    'fsq*0m<a6v6u=<%2{U0K^{kStezsJ91XqG$H*Fa3feDnwvjjeYS@mzdi5`{s2z$jzhVN+TP8O)<A;M|ay?_!;{s?'
+    ';4%RTY^~TuS+5Umwj=f`rBtkL1@GH-VHEUjaH7kqNS+ZLs%8M&v#&SMpnJ31ZEm#4~rSXf{2wkLo3TIM_Krxh8qu'
+    '|)avXPFcr~BozAC`3Q&7c*e%m*4RhcUe)6Vc9!Lg@@N=qMPKb_7l^nGWzWB<7!U&QOPwGhX{oHIq*LDTaVt+2%%q'
+    'KFKE_E}a)ne!c|$4q$d^_#8~;$zRP1<sreAb#(rN*(h5}Q;_Xnj@v*Aj@s6EyS-&ie5ZJrV^4yk_>4SU_`oJ~6JB'
+    ')rt5)f=wi#$IMilGZ(*7sjovx5o!N*uEAN8kSfQQ0uYS^_>*1BU0=*#CEgMy_idgOC6+11BTx%UjHxFo+mmauH|4'
+    '%7e4x4EhQLE~f@(lDlR9mx6L9)%F4vIXNlGpGzmIREO@nk}T9H23s%C~4(5=*Rwqm-8acnNf$Bzm^vC^QxFnFx}$'
+    'zW-D<~^~8Py@^~*jhfPm!M46Rq;;aMGx7vr3A9w$`XJZv9eCh^ak4WdfPz@P<upS~C5_6aPy;$e_|Cr81*SW|EwX'
+    'K;nJ8>NmXCC9MbfA3Wxqy7f+?UeKP`4Hg&t)MO;0rF3Y^1_l^DmjNY_|(FIoCuHVzE%VYy#owe>Ot^FfqK7r#?TY'
+    'I_5&|(C4WZw=XPY_xcJK{h)9Ge(#=@dz!DqH2OI`ubj3Y0D$?vO56I#S&$vo;%ZhG#Y}=!^`L`Ya{NK^-l>-CBD='
+    'vH{6~rjs|cFKPsO&8WHoIZR3xXc3&p7lIgGWtC#Ti+J320^Ee~Z^CBoUCyc*r{cIOielFzqD$5Y3U4OvB_AB*?6F'
+    '~&13?VM<sxm=F*caMUf36L-99eyz99do`Rd4H+X9di5#k-UXC<jv6^#)^g2Q|4qz-d^+NvC!Z)R2L~bZ{2UP%Q~$'
+    'qTkOh^s5P9mKuS_@mSs1VF&930t??*1{>?a#7B}%#;AH54&97m({JB3%_u;9?fTUDa;<gLn!X3@r*69Ht=^D~xwB'
+    'Y&!l1wbJ&k1{K*9gKq@J(pI9P)Zh8$0)eZm!xj$;7L$H^A|)OGVbV_~HB}?vsKwaI7N+^tsZ`l5*DH5m&5=&<`T5'
+    '$xGUc=YpWUGn@WQvUB1rdvIyn+ybU#^Z7N!EK36%4#Ev+EWBLldqxMG`KHR2D-j5i%tsu3U;-0fx_$S=`#6+?C_~'
+    '3QFv%_Q=4V84XKg(ga&Dk5-Gy$lsavIlpF&Uym0WS%1jyR3Zv}DR_)n@U_Tn(IqL#dr(lE^RCQiyIo45=ksgVU++'
+    'qVo=7QC-(nIKr=B8wLW1`9I1HNY%bIC69>^iVd*o`15S8*b2|Y!B#t8(G}e979lyWmK{`K0RKe6<DWvU=15x7RLo'
+    'TcQWe|*YF$`AlW(*@rU^#<&qs4zj9(iuD|dq^8>8{=vExleuyChBr)*&m4aQe>#9Fe|C%KHL8DSt7XsVVDQ&3;pH'
+    'XXp)X5$e30mnrV`Gxaaxh!%hzj;Vt7L`zi*jKD9Q3hAR0oBLzpLpSUvYYazHwBA`j*U*$PB6F-M^urOb_SY9cX}k'
+    '%6Ej6Z?U~pFyA@-0OQ3XoA(}doLT|~pLY(u6ha%c0Nfbp4WG)pXjdr4EBDf&Mc_t-PC<-7l*J?@5=l9Q5}LSdc+u'
+    '0$i=`*7V18OMIyE)Yo)2m5TluSGKLYyvjl?681BzlEzzAuVQECuP3fUNaZufb_)7p1_!Y1g6Sx>w)ra5bILsB-L*'
+    'in+m#<v%^M_Jv_Qe*=J)F?z(^u4^M-#x$5Ip)a9+q3_Y({B}BUpGwGE0yz`9)RB!s-SylWk5rt;LF+m;PAQ&55a_'
+    'g7O4B^U2{1(SoHb!bV%AE!F(Z+AT~*pulI|(R?U46r|eN+8KFadg5!LJ3?y-Yp5pFD*CMMR=gO=gKA@J@Fw^geMA'
+    '4%YL6$yduuPzx?1kMuyjipOb+e(M{E(1??*^&h68lVNQ_}eEy{5nWGU^$RHrcN?!?vX1Dz}NuvhT6Z3pfne6Nsl;'
+    'gzBhj#0?)Y_iXu=zvWP4F-0b5+$e19ifl0T6KfjS5yCr(yYV{2D3uF=x9t#b-dIQqj%->OMPC6)e;5en=)hxQy)X'
+    'Z)QyN$Y??CF21o5?0)OyK=TsOyFowe74p@{a0%}8)t2U0rOM$>R66T8rSxy5|ioM)1p7vfC&!KJ#xwIXq(P`N0?_'
+    '9`S4-GbCA6tXkh%;5&kfr&S^F}u$eL_y}~<2czY$;t>$(<yD}le9YFoo)j+W^ysvN(l~>ax?Ah1=c&%o(RpzjcL('
+    '-P5@}v)0B`>@N@W7cvU^o=0VzKC~7+rR;+FQGnInrW34o-iS%h#)Myg~EPE4r>ViA0q^82#1%<rU(0G0gxYG;yq!'
+    'vi5@+8|u8G!#<h_PVSPM1@Z`#~-&np{e)h$^Gs#iFuLl67)`JP##ow54HrnzV*2c_^}JTW;Fn-G<v~n-J#b5E`RQ'
+    '>gR-Nmq+1emYL=?1oJylaiN|mK)#@<4L(MXOR7ts6!Hf88nE6P51ZnMI%^M1w>^vXtQBZ09JP=1yQ0_%LNKN#wC1'
+    'bSTtK@&0laqAiR}Y6OY=V){%;wz2)+R4ueAOa$Gv1$4JgyDDSlpW`_W*@rfe>On2rKg-*JB8cS0Eck(yQhV1fxuM'
+    'XO3@89B#frZowY)S+DN2?xgINeJFgS<=7{Pl_JFwD|BJ7eT=qb<dd^RcEh!=vM5P1mccWKvk__J0}m*k&3QYFCwp'
+    '%^7i^weY6Tz2_}(*=f2RKl1Cqk>1<DCSosY&F^rGMDppX`&u-d(AWdxRx~Vf4DbyaX*gI}>XX^$zi#7z*K26--bX'
+    '-cY41wru+P9XXUV@dEE_KWb3DMJjw-{tG__7D@I%vPn^|j`Dk`$>9i1_IK#>&s<9I(ljXOM=npX(T^V&Fw!eDMwu'
+    'lglQy-~`u*jy{{+;Fdw7Vul521g&Z?y#5^ElMllb;_3DmzCXQV`R{GUk6nLo`w(+Ib`pz)v)}YcCb4Z@5P}IKkA{'
+    'fVO959hu12c3ETo-&y>jFR{bIZw{aEW#dnakcay!kBl3^(Hg^<a<d7fy^K_bXM^RO&y>q;}Vu&YUUSs8OL)tbWSl'
+    '^L=HmkJG##=@~AUv<?L7H0Ue8?qQ_KW$L)&3h??ZQUBJ8eqDQrN`fTKCGp*F2{p%*qH_ha*D5w3LN_(?BJuW!0=`'
+    '#+zrifQfK2bTXVz#L`>J4);$|xZLNL<Jg8i;F`f7sEoEU$19NQy6_Ct=F7Ko%DA3U=TkxtVu9st}lPiT-Xw8Hz$g'
+    'vG?iF7H7iw(U{dg<=3o!-MLdHz5_XS~agCPX<-(QpDL#ZasR{XaoqD{8VCRfjr`g8Gl!?(!OUVEWY*FA&l5I`fU`'
+    '!9X2-@Yn'
 )
-
-CRC7_TABLE = bytes([
-    0,9,18,27,36,45,54,63,72,65,90,83,108,101,126,119,25,16,11,2,61,52,47,38,
-    81,88,67,74,117,124,103,110,50,59,32,41,22,31,4,13,122,115,104,97,94,87,76,69,
-    43,34,57,48,15,6,29,20,99,106,113,120,71,78,85,92,100,109,118,127,64,73,82,91,
-    44,37,62,55,8,1,26,19,125,116,111,102,89,80,75,66,53,60,39,46,17,24,3,10,
-    86,95,68,77,114,123,96,105,30,23,12,5,58,51,40,33,79,70,93,84,107,98,121,112,
-    7,14,21,28,35,42,49,56,65,72,83,90,101,108,119,126,9,0,27,18,45,36,63,54,
-    88,81,74,67,124,117,110,103,16,25,2,11,52,61,38,47,115,122,97,104,87,94,69,76,
-    59,50,41,32,31,22,13,4,106,99,120,113,78,71,92,85,34,43,48,57,6,15,20,29,
-    37,44,55,62,1,8,19,26,109,100,127,118,73,64,91,82,60,53,46,39,24,17,10,3,
-    116,125,102,111,80,89,66,75,23,30,5,12,51,58,33,40,95,86,77,68,123,114,105,96,
-    14,7,28,21,42,35,56,49,70,79,84,93,98,107,112,121,
-])
-_DELTA = 0x9E3779B9
-_ROUNDS = 16
-_FIELD_SIZES = {0:1, 1:2, 2:2, 3:1, 4:2}
-_FIELD_NAMES = {0:"sendOption", 1:"cmd", 2:"orderId", 3:"flags", 4:"length"}
-
-# ═══════════════════════════ MATCH COUNTER ═══════════════════════════
-_match_counters: Dict[str, int] = {}
-_match_counter_lock = asyncio.Lock()
-
-async def _inc_match(uid):
-    async with _match_counter_lock:
-        _match_counters[uid] = _match_counters.get(uid, 0) + 1
-        return _match_counters[uid]
-
-async def _dec_match(uid):
-    async with _match_counter_lock:
-        if uid in _match_counters and _match_counters[uid] > 0:
-            _match_counters[uid] -= 1
-        return _match_counters.get(uid, 0)
-
-async def _get_match_count(uid):
-    async with _match_counter_lock:
-        return _match_counters.get(uid, 0)
-
-# ═══════════════════════════ SQUAD GROUP ═══════════════════════════
-class TeamGroup:
-    def __init__(self, gid: int, size: int = TEAM_SIZE):
-        self.gid = gid
-        self.size = max(1, min(int(size), TEAM_SIZE))
-        self.peers: Dict[str, Any] = {}
-        self.leader_uid: Optional[str] = None
-        self.team_code: Optional[str] = None
-        self.pk_code: Optional[str] = None
-        self.members: set = set()
-        self.members_lock = asyncio.Lock()
-        self.lock = asyncio.Lock()
-        self.active = {"flag": True}
-
-    def tag(self) -> str:
-        return f"G{self.gid}"
-
-async def team_member_join(grp: TeamGroup, uid):
-    uid = str(uid)
-    async with grp.members_lock:
-        before = len(grp.members)
-        grp.members.add(uid)
-        after = len(grp.members)
-    if after != before:
-        print_success(f"[TEAM-{grp.tag()}] 👥 In team ({after}/{grp.size}) | joined: {uid}")
-    return after
-
-async def team_member_leave(grp: TeamGroup, uid):
-    async with grp.members_lock:
-        grp.members.discard(str(uid))
-
-async def team_member_count(grp: TeamGroup):
-    async with grp.members_lock:
-        return len(grp.members)
-
-async def team_member_reset(grp: TeamGroup, keep_leader=True):
-    async with grp.members_lock:
-        grp.members.clear()
-        if keep_leader and grp.leader_uid:
-            grp.members.add(grp.leader_uid)
-
-# ═══════════════════════════ TOKEN CACHE ═══════════════════════════
-_token_cache_memo = {}
-_token_cache_memo_time = 0.0
-_token_cache_disk_unreadable = False
-_TOKEN_CACHE_MEMO_TTL = 5.0
-
-def _json_serializer(obj):
-    if isinstance(obj, (bytes, bytearray)): return {"__bytes_hex__": bytes(obj).hex()}
-    raise TypeError(f"not serializable: {type(obj)}")
-
-def _json_deserializer(obj):
-    if isinstance(obj, dict):
-        if "__bytes_hex__" in obj and len(obj) == 1:
-            try: return bytes.fromhex(obj["__bytes_hex__"])
-            except Exception: return b""
-        return {k: _json_deserializer(v) for k, v in obj.items()}
-    if isinstance(obj, list): return [_json_deserializer(x) for x in obj]
-    return obj
-
-def _load_token_cache():
-    global _token_cache_memo, _token_cache_memo_time, _token_cache_disk_unreadable
-    now = time.time()
-    # Never overwrite a malformed/unreadable user file during this run. A
-    # corrected file can be used after restarting the program.
-    if _token_cache_disk_unreadable:
-        return _token_cache_memo
-    if _token_cache_memo and 0 <= now - _token_cache_memo_time < _TOKEN_CACHE_MEMO_TTL:
-        return _token_cache_memo
-    if not os.path.exists(TOKEN_CACHE_FILE):
-        _token_cache_memo = {}; _token_cache_memo_time = now
-        return _token_cache_memo
-    try:
-        with open(TOKEN_CACHE_FILE, "r", encoding="utf-8") as f:
-            content = f.read().strip()
-        data = json.loads(content) if content else {}
-        if not isinstance(data, dict):
-            raise ValueError("root must be dict")
-        _token_cache_memo = _json_deserializer(data)
-        _token_cache_memo_time = now
-        return _token_cache_memo
-    except (OSError, ValueError, TypeError, RecursionError):
-        _token_cache_memo = {}; _token_cache_memo_time = now
-        _token_cache_disk_unreadable = True
-        print_warning("Token cache unreadable; original preserved, using memory for this run.")
-        return _token_cache_memo
-
-def _save_token_cache(cache):
-    global _token_cache_memo, _token_cache_memo_time, _token_cache_disk_unreadable
-    # Keep a usable in-process cache even if the file is unwritable.
-    _token_cache_memo = cache; _token_cache_memo_time = time.time()
-    if _token_cache_disk_unreadable:
-        return
-    tmp = None
-    try:
-        directory = os.path.dirname(os.path.abspath(TOKEN_CACHE_FILE))
-        # NamedTemporaryFile creates a private 0600 file on POSIX. Replace
-        # atomically instead of exposing a partly written credentials file.
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
-                                         prefix=".token_cache-", suffix=".tmp", delete=False) as f:
-            tmp = f.name
-            json.dump(cache, f, indent=2, default=_json_serializer)
-        os.replace(tmp, TOKEN_CACHE_FILE)
-        tmp = None
-    except (OSError, ValueError, TypeError) as exc:
-        # Do not discard unsaved entries when the normal short memo TTL ends.
-        _token_cache_disk_unreadable = True
-        print_error(f"Cache save failed ({type(exc).__name__}); using memory this run.")
-    finally:
-        if tmp is not None:
-            try: os.unlink(tmp)  # Only the temporary file created above.
-            except OSError: pass
-
-def cache_get(uid):
-    entry = _load_token_cache().get(str(uid))
-    if not token_cache_policy.valid_session(entry, time.time(), TOKEN_CACHE_TTL):
-        # A stale/bad entry is not deleted merely because fresh login may fail.
-        return None
-    # Bridge accepts bytes or hex; legacy session helpers require bytes. Do not
-    # mutate the on-disk entry or shared memo when normalizing valid hex keys.
-    result = dict(entry)
-    for field in ('aes_ak', 'iv_i'):
-        if isinstance(result[field], str):
-            result[field] = bytes.fromhex(result[field])
-        elif isinstance(result[field], bytearray):
-            result[field] = bytes(result[field])
-    return result
-
-def cache_set(uid, data):
-    cache = _load_token_cache()
-    e = dict(data); e.pop('_cache_hit', None); e["cached_at"] = time.time()
-    cache[str(uid)] = e; _save_token_cache(cache)
-
-
-def _cached_login_compatible(entry, region, *, uid=None, password=None, access_token=None):
-    if not token_cache_policy.valid_session(entry, time.time(), TOKEN_CACHE_TTL):
-        return False
-    return token_cache_policy.matches_login(
-        entry, region=str(region or "IND"), client_version=FORCED_CLIENT_VERSION,
-        ind_profile=major_login_profile.PROFILE_ID, ind_release=major_login_profile.RELEASE_VERSION,
-        uid=uid, password=password, access_token=access_token)
-
-def cache_invalidate(uid):
-    cache = _load_token_cache()
-    if str(uid) in cache:
-        del cache[str(uid)]; _save_token_cache(cache)
-
-def _update_cache_profile(data, level, exp):
-    try:
-        keys = []
-        if data.get('auth_uid'): keys.append(str(data['auth_uid']))
-        if data.get('auth_token'): keys.append(f"tok_{data['auth_token'][:20]}")
-        if not keys: return
-        cache = _load_token_cache(); ch = False
-        for k in keys:
-            if k in cache and isinstance(cache[k], dict):
-                cache[k]['level'] = level; cache[k]['exp'] = exp; ch = True
-        if ch: _save_token_cache(cache)
-    except Exception: pass
-
-# ═══════════════════════════ CRYPTO / PROTOBUF ═══════════════════════════
-async def aes_encrypt(payload, key, iv):
-    return AES.new(key, AES.MODE_CBC, iv).encrypt(pad(payload, AES.block_size))
-
-async def get_playstore_version():
-    try:
-        loop = asyncio.get_event_loop()
-        res = await loop.run_in_executor(
-            None, lambda: play_scraper('com.dts.freefireth', lang='hi', country='id'))
-        return res.get("version")
-    except Exception:
-        return "1.134.14"
-
-def get_app_version():
-    try: return play_scraper('com.dts.freefireth').get('version')
-    except Exception: return "1.134.14"
-
-async def version_config(region="IND"):
-    app_version = await get_playstore_version()
-    lang = REGION_LANG.get(str(region).upper(), "en")
-    url = ("https://version.ggwhitehawk.com/live/ver.php"
-           f"?version={app_version}&lang={lang}&device=android&channel=android"
-           f"&appstore=googleplay&region={str(region).upper()}"
-           "&whitelist_version=1.3.0&whitelist_sp_version=1.0.0")
-    try:
-        r = await client.get(url); r.raise_for_status()
-        j = r.json()
-        su = j.get("server_url"); lr = j.get("latest_release_version")
-        if not su:
-            print_error("[LOGIN] Version configuration missing server URL")
-            return None
-        gops = [u.strip() for u in j.get("gop_url", "").split(";") if u.strip()]
-        gop_1 = gops[0] if gops else "https://ffmconnect.ppmainecoonghj.com"
-        remote = FORCED_CLIENT_VERSION or j.get("remote_version") or app_version
-        return lr, remote, su, gop_1, app_version
-    except Exception as exc:
-        print_error(f"[LOGIN] Version configuration failed: {type(exc).__name__}")
-        return None
-
-async def get_access_token(uid, password):
-    url = "https://100067.connect.garena.com/oauth/guest/token/grant"
-    hdrs = {
-        "Host": "100067.connect.garena.com",
-        "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 12; SM-G998B)",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept-Encoding": "gzip, deflate, br", "Connection": "close"
-    }
-    data = {
-        "uid": uid, "password": password, "response_type": "token", "client_type": "2",
-        "client_secret": HEX_KEY, "client_id": "100067"
-    }
-    for attempt in range(5):
-        try:
-            r = await client.post(url, headers=hdrs, data=data)
-            if r.status_code == 200:
-                try:
-                    d = r.json()
-                except ValueError:
-                    print_error("[LOGIN] Guest token grant: invalid JSON response")
-                    return None
-                oid = d.get("open_id"); at = d.get("access_token"); pf = d.get("platform", 4)
-                if oid and at: return oid, at, pf
-                print_error("[LOGIN] Guest token grant: response missing required fields")
-                return None
-            print_error(f"[LOGIN] Guest token grant: HTTP {r.status_code} (attempt {attempt+1}/5)")
-            if 400 <= r.status_code < 500 and r.status_code != 429:
-                return None
-            if r.status_code == 429:
-                await asyncio.sleep(1); continue
-        except Exception as exc:
-            print_error(f"[LOGIN] Guest token grant: {type(exc).__name__} (attempt {attempt+1}/5)")
-        if attempt < 4:
-            await asyncio.sleep(0.5)
-    return None
-
-
-def generate_signature(payload_str):
-    return hmac.new(API_KEY, payload_str.encode(), hashlib.sha256).hexdigest()
-
-async def register_account(password, gop_url, app_version):
-    await asyncio.sleep(3.0)
-    connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
-    rp = {"app_id": 100067, "client_type": 2, "password": password, "source": 2}
-    payload = json.dumps(rp, separators=(',', ':'))
-    sig = generate_signature(payload)
-    hdrs = {
-        "User-Agent": f"GarenaMSDK/4.0.44(SM-E135F ;Android 14;en;GB;app {app_version} 2019118525;)",
-        "Authorization": f"Signature {sig}",
-        "Accept": "application/json",
-        "Content-Type": "application/json; charset=utf-8",
-    }
-    try:
-        async with aiohttp.ClientSession(connector=connector) as s:
-            async with s.post(f"{gop_url}/api/v2/oauth/guest:register", headers=hdrs,
-                              data=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                data = json.loads(await resp.text())
-                if data.get("code") == 0: return data["data"]["uid"]
-    except Exception: pass
-    return None
-
-async def grant_token(uid, password, gop_url, app_version, max_attempts=5):
-    gp = {
-        "client_id": 100067, "client_secret": HEX_KEY, "client_type": 2,
-        "device_id": f"02-{uuid.uuid4()}", "password": password,
-        "response_type": "token", "uid": int(uid),
-    }
-    payload = json.dumps(gp, separators=(',', ':'))
-    sig = generate_signature(payload)
-    hdrs = {
-        "User-Agent": f"GarenaMSDK/4.0.44(SM-E135F ;Android 14;en;GB;app {app_version} 2019118525;)",
-        "Authorization": f"Signature {sig}",
-        "Accept": "application/json",
-        "Content-Type": "application/json; charset=utf-8",
-    }
-    urls = [f"{gop_url}/api/v2/oauth/guest/token:grant",
-            f"{gop_url}/api/v2/oauth/guest:token:grant"]
-    connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
-    last_reason = "unknown"
-    for attempt in range(max_attempts):
-        for url in urls:
-            try:
-                async with aiohttp.ClientSession(connector=connector) as s:
-                    async with s.post(url, headers=hdrs, data=payload,
-                                      timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                        text = await resp.text()
-                        if resp.status != 200:
-                            last_reason = f"HTTP {resp.status}: {text[:100]}"; continue
-                        try: data = json.loads(text)
-                        except Exception:
-                            last_reason = f"non-JSON: {text[:100]}"; continue
-                        if data.get("code") == 0 and data.get("data"): return data["data"]
-                        last_reason = f"code={data.get('code')} msg={data.get('message') or '?'}"
-            except Exception as e:
-                last_reason = f"{type(e).__name__}: {e}"
-        if attempt < max_attempts - 1:
-            await asyncio.sleep(2.0 + attempt * 1.5)
-    print_error(f"[GRANT] failed for UID {uid} | last={last_reason}")
-    return None
-
-async def parse_results(parsed):
-    out = {}
-    for r in parsed:
-        fd = {"wire_type": r.wire_type}
-        if r.wire_type in ("varint", "string", "bytes"): fd["data"] = r.data
-        elif r.wire_type == "length_delimited":
-            fd["data"] = await parse_results(r.data.results)
-        out[r.field] = fd
-    return out
-
-async def decode_protobuf(data):
-    parsed = Parser().parse(data)
-    return json.dumps(await parse_results(parsed))
-
-def decode_varint(data, offset):
-    result = 0; shift = 0
-    while offset < len(data):
-        byte = data[offset]
-        result |= (byte & 0x7F) << shift
-        offset += 1
-        if not (byte & 0x80): return result, offset
-        shift += 7
-    return None, offset
-
-def decode_zigzag(n: int) -> int:
-    return (n >> 1) ^ (-(n & 1))
-
-def decode_protobuf_2(data):
-    result = {}; offset = 0; dl = len(data)
-    while offset < dl:
-        header, offset = decode_varint(data, offset)
-        if header is None: break
-        fn = header >> 3; wt = header & 0x7
-        if wt == 0:
-            v, offset = decode_varint(data, offset)
-            if v is not None: result[fn] = v
-        elif wt == 2:
-            length, offset = decode_varint(data, offset)
-            if length is None: break
-            value = data[offset:offset+length]; offset += length
-            try:
-                s = value.decode('utf-8')
-                result[fn] = s if s else value.hex()
-            except UnicodeDecodeError:
-                nested = decode_protobuf_2(value)
-                result[fn] = nested if nested else value.hex()
-        elif wt == 1: offset += 8
-        elif wt == 3: offset += 4
-        else: break
-    return result
-
-def extract_raw_fields(data: bytes) -> dict:
-    result = {}; offset = 0; dl = len(data)
-    while offset < dl:
-        header, offset = decode_varint(data, offset)
-        if header is None: break
-        fn = header >> 3; wt = header & 0x7
-        if wt == 0:
-            v, offset = decode_varint(data, offset)
-            if v is not None: result[fn] = v
-        elif wt == 2:
-            length, offset = decode_varint(data, offset)
-            if length is None: break
-            if offset + length > dl: break
-            result[fn] = bytes(data[offset:offset+length]); offset += length
-        elif wt == 1: offset += 8
-        elif wt == 3: offset += 4
-        else: break
-    return result
-
-def _parse_results_sync(results):
-    out = {}
-    for r in results:
-        fd = {"wire_type": r.wire_type}
-        if r.wire_type == "varint": fd["data"] = r.data
-        elif r.wire_type in ("string", "bytes"): fd["data"] = r.data
-        elif r.wire_type == "length_delimited":
-            if hasattr(r.data, "results"): fd["data"] = _parse_results_sync(r.data.results)
-            elif isinstance(r.data, list): fd["data"] = _parse_results_sync(r.data)
-            else: fd["data"] = str(r.data)
-        out[str(r.field)] = fd
-    return out
-
-def decode_protobuf_dict(data: bytes) -> dict:
-    try: return _parse_results_sync(Parser().parse(data))
-    except Exception: return {}
-
-async def decode_protobuf_async(data):
-    try: return json.dumps(_parse_results_sync(Parser().parse(data)))
-    except Exception: return "{}"
-
-def _decode_proto_manual(data):
-    result = {}; offset = 0; dl = len(data)
-    while offset < dl:
-        header = 0; shift = 0
-        while offset < dl:
-            b = data[offset]; offset += 1
-            header |= (b & 0x7F) << shift
-            if not (b & 0x80): break
-            shift += 7
-            if shift > 28: break
-        if header == 0: break
-        fn = header >> 3; wt = header & 0x7
-        if fn == 0: break
-        if wt == 0:
-            v = 0; shift = 0
-            while offset < dl:
-                b = data[offset]; offset += 1
-                v |= (b & 0x7F) << shift
-                if not (b & 0x80): break
-                shift += 7
-                if shift > 63: break
-            result[fn] = v
-        elif wt == 2:
-            length = 0; shift = 0
-            while offset < dl:
-                b = data[offset]; offset += 1
-                length |= (b & 0x7F) << shift
-                if not (b & 0x80): break
-                shift += 7
-                if shift > 28: break
-            if length > dl - offset: break
-            value = data[offset:offset+length]; offset += length
-            try:
-                s = value.decode('utf-8')
-                if s and all(31 < ord(c) < 127 or ord(c) in (9, 10, 13) for c in s):
-                    result[fn] = s
-                else:
-                    nested = _decode_proto_manual(value)
-                    result[fn] = nested if nested else value.hex()
-            except UnicodeDecodeError:
-                nested = _decode_proto_manual(value)
-                result[fn] = nested if nested else value.hex()
-        elif wt == 5: offset += 4
-        elif wt == 1: offset += 8
-        else: break
-    return result
-
-def _wrap_manual(inner):
-    try:
-        alt = _decode_proto_manual(inner)
-        if alt and len(alt) > 0:
-            return {str(k): {"data": v} for k, v in alt.items()}
-    except Exception: pass
-    return None
-
-def encode_varint(n):
-    out = bytearray()
-    if n < 0: n &= 0xFFFFFFFFFFFFFFFF
-    while True:
-        b = n & 0x7F; n >>= 7
-        if n: b |= 0x80
-        out.append(b)
-        if not n: break
-    return bytes(out)
-
-def _pb_varint(fn, val): return encode_varint((fn << 3) | 0) + encode_varint(val)
-def _pb_length(fn, val):
-    enc = val.encode('utf-8') if isinstance(val, str) else val
-    return encode_varint((fn << 3) | 2) + encode_varint(len(enc)) + enc
-
-def create_proto(fields):
-    packet = bytearray()
-    for field, value in fields.items():
-        if isinstance(field, str): field = int(field)
-        if isinstance(value, dict):
-            packet.extend(_pb_length(field, bytes(create_proto(value))))
-        elif isinstance(value, list):
-            for item in value:
-                if isinstance(item, dict): packet.extend(_pb_length(field, bytes(create_proto(item))))
-                elif isinstance(item, str): packet.extend(_pb_length(field, item))
-                elif isinstance(item, (bytes, bytearray)): packet.extend(_pb_length(field, bytes(item)))
-                elif isinstance(item, bool): packet.extend(_pb_varint(field, 1 if item else 0))
-                elif isinstance(item, int): packet.extend(_pb_varint(field, item))
-        elif isinstance(value, bool): packet.extend(_pb_varint(field, 1 if value else 0))
-        elif isinstance(value, int): packet.extend(_pb_varint(field, value))
-        elif isinstance(value, str): packet.extend(_pb_length(field, value))
-        elif isinstance(value, (bytes, bytearray)): packet.extend(_pb_length(field, bytes(value)))
-    return bytes(packet)
-
-def _encode_proto_std(fields):
-    out = b""
-    for f in sorted(fields.keys()):
-        v = fields[f]
-        if isinstance(v, bool): out += encode_varint((f << 3) | 0) + encode_varint(int(v))
-        elif isinstance(v, int): out += encode_varint((f << 3) | 0) + encode_varint(v)
-        elif isinstance(v, (str, bytes)):
-            if isinstance(v, str): v = v.encode()
-            out += encode_varint((f << 3) | 2) + encode_varint(len(v)) + v
-    return out
-
-def encrypt_api(plain_hex):
-    return AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(
-        pad(bytes.fromhex(plain_hex), AES.block_size)).hex()
-
-def encrypt_aes(hex_data: str) -> str:
-    return encrypt_api(hex_data)
-
-def create_packet(Pk, N, K, V):
-    if isinstance(K, str): K = bytes.fromhex(K) if len(K) == 32 else K.encode()
-    if isinstance(V, str): V = bytes.fromhex(V) if len(V) == 32 else V.encode()
-    PkEnc = AES.new(K, AES.MODE_CBC, V).encrypt(pad(bytes.fromhex(Pk), 16)).hex()
-    L = len(PkEnc) // 2
-    hexlen = hex(L)[2:]
-    if len(hexlen) % 2 != 0: hexlen = '0' + hexlen
-    pad_len = 12 - len(N) - len(hexlen)
-    if pad_len < 0: pad_len = 0
-    return bytes.fromhex(N + ('0' * pad_len) + hexlen + PkEnc)
-
-# ═══════════ SQUAD PACKETS ═══════════
-def create_team(key, iv, game_version="2.133.21"):
-    fields = {
-        1: 1, 2: {2: bytes.fromhex("01"), 3: 1, 4: 3, 5: "en",
-            8: {1: "IDC3", 2: 123, 3: "IND"}, 9: 1,
-            10: bytes.fromhex("01090a0b1219202729"), 11: 2, 13: 1,
-            14: {1: "08FBA33B4BABE2790205390333330000009700050092005F72697EB2134DCBB2467625142201040e38e848dc0e748c3f6aa04d81000000ff1113090dcacfa16d",
-                 2: 478, 3: "7e585d55", 4: "y[Z]", 6: 12, 7: "15686677735a7506101c",
-                 8: str(game_version), 9: 3, 10: 1, 11: "03626253513637754174"},
-            19: 329, 21: bytes.fromhex("374f521955"), 24: {1: 21},
-            27: "a_6534489873065906362"}}
-    return create_packet(create_proto(fields).hex(), "0515", key, iv)
-
-def team_fresh(account_id, key, iv):
-    return create_packet(create_proto({1: 72, 2: {1: int(account_id)}}).hex(), "0515", key, iv)
-
-def invite_player_in_team(target_uid, key, iv, region="IND"):
-    return create_packet(create_proto({1: 2, 2: {1: int(target_uid), 2: region, 4: 1}}).hex(),
-                         "0515", key, iv)
-
-def accept_team_invite(target_uid, group_id, key, iv):
-    fields = {1: 4, 2: {1: int(target_uid), 3: int(target_uid),
-        4: bytes.fromhex("0107090a0b120f19202729"), 8: 1,
-        9: {1: "08FBA33B0522052002041B0222220007000C00010004000547E265AE1080779546762514110104076fa2e8770e748c3f6a68ed75000000ff08080500cacfa16d",
-            2: 235, 3: {14: 80, 11: 86}, 4: "{Y\\R", 6: 13, 7: {2: 4},
-            8: "2.133.21", 9: 2, 10: 1, 11: "0362625351"},
-        10: str(group_id),
-        11: {"1": "IDC3", "2": 107, "3": "IND"}, 13: "en", 16: "374f5219",
-        20: {1: 21}, 23: "a_6534489873065906362",
-        24: "https://dl-sg-production.freefiremobile.com/",
-        27: {1: 2, 2: 4}}}
-    return create_packet(create_proto(fields).hex(), "0515", key, iv)
-
-def start_match_team(account_id, key, iv, region="IND"):
-    fields = {1: 9, 2: {1: int(account_id), 7: {1: "IDC3", 2: 410, 3: region}}}
-    return create_packet(create_proto(fields).hex(), "0515", key, iv)
-
-def ready_for_game(uid, key, iv):
-    return create_packet(create_proto({1: 15, 2: {1: uid, 2: 1}}).hex(), "0519", key, iv)
-
-# ═══════════════════════════ NEW START MATCH ═══════════════════════════
-def _b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-def build_match_prepare_payload(uid: int, name: str, account_id: int,
-                                region: str = "IND", map_id: int = 41000) -> dict:
-    return {
-        1: int(uid), 2: str(name), 3: 2, 4: 102000007, 5: 50,
-        6: bytes.fromhex("c0b5ce64c091e66080c38566c09ae06180a897638096a361"),
-        10: int(account_id), 11: 45, 13: 49, 14: 1000,
-        15: bytes.fromhex("c205b622ba10da16"),
-        16: region, 17: region, 18: 1, 22: 301, 24: 1, 25: 1, 28: 1,
-        29: 1001000100, 33: 49, 40: 1, 46: "", 50: "", 53: "",
-        55: 3800, 56: 2, 62: 3800, 63: 2, 66: 2, 69: "", 89: 1, 94: 96,
-        107: 1, 110: "", 111: "", 123: 301, 124: "", 126: "",
-        131: 3, 132: 4, 133: 16000,
-        141: {1: "no_prefer", 2: "no_prefer", 3: "no_prefer", 4: "no_prefer",
-              5: "no_prefer", 6: "no_feeling", 11: "no_prefer", 12: "no_prefer",
-              13: "no_prefer", 14: "no_prefer", 16: 2, 17: 1,
-              18: [{1: 1}, {1: 2}]},
-        149: "\x00", 157: 1, 169: int(map_id), 170: 2, 175: 3, 176: 2,
-        179: int(time.time()), 190: "", 193: {1: int(uid)}, 208: f"a_{uid}",
-        216: {1: 1, 2: [{2: 706}, {1: 1, 2: 4406}, {1: 2, 2: 2106}, {1: 3, 2: 2906}], 5: 1},
-        220: 1, 221: 1, 231: "", 237: "2019118527",
-    }
-
-def build_match_prepare_jwt(uid: int, name: str, account_id: int,
-                            signature: Optional[str] = None,
-                            hmac_key: Optional[bytes] = None,
-                            region: str = "IND", map_id: int = 41000) -> str:
-    header = b'{"alg":"HS256","typ":"JWT"}'
-    payload_bytes = create_proto(build_match_prepare_payload(uid, name, account_id,
-                                                            region=region, map_id=map_id))
-    signing_input = f"{_b64url(header)}.{_b64url(payload_bytes)}"
-    if signature:
-        return f"{signing_input}.{signature}"
-    if hmac_key:
-        sig = hmac.new(hmac_key, signing_input.encode(), hashlib.sha256).digest()
-        return f"{signing_input}.{_b64url(sig)}"
-    return signing_input + "."
-
-def build_start_match_v2(account_id, uid, name, server_ip_port, udp_key, jwt_token,
-                         match_code="04312", region="IND", mode=5, map_id=41000,
-                         team_size=4, key=None, iv=None, framed=True) -> bytes:
-    fields = {
-        1: int(account_id), 2: str(server_ip_port), 3: str(udp_key),
-        4: str(jwt_token), 5: int(mode), 6: 1, 7: 1, 8: 1, 13: 1,
-        42: str(match_code), 44: 1, 45: int(team_size), 46: int(map_id),
-    }
-    proto_hex = create_proto(fields).hex()
-    if framed and key and iv:
-        return create_packet(proto_hex, "0515", key, iv)
-    return proto_hex
-
-def build_start_match_hex(*args, **kwargs) -> str:
-    kwargs["framed"] = False
-    return build_start_match_v2(*args, **kwargs)
-
-# ═══════════════════════════ MAJORREGISTER / LOGIN / GETLOGIN ═══════════════════════════
-async def major_register(release_v, access_token, open_id, name, game_version,
-                         login_url, lang_code="en"):
-    field14 = bytes(ord(c) ^ KEYSTREAM[i % 32] for i, c in enumerate(open_id))
-    fields = {1: name, 2: access_token, 3: open_id, 5: 102000007, 6: 4, 7: 1, 13: 1,
-              14: field14, 15: lang_code, 16: 2, 20: game_version, 21: 1, 22: GGRE_RAW}
-    proto = _encode_proto_std(fields)
-    payload = AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(pad(proto, 16))
-    url = f"{login_url.rstrip('/')}/MajorRegister"
-    hdrs = {
-        "Accept": "*/*", "Authorization": "Bearer ",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "ReleaseVersion": f"{release_v}",
-        "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-        "X-GA": "v1 1", "X-GA-SV": str(int(time.time())),
-        "X-Unity-Version": "2018.4.12f1",
-    }
-    try:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
-            async with s.post(url, headers=hdrs, data=payload, ssl=ctx) as resp:
-                content = await resp.read()
-                if resp.status != 200 or not content: return None
-                for off in [0, 64, 48, 32, 16]:
-                    if off >= len(content): continue
-                    try:
-                        r = decode_protobuf_2(content[off:])
-                        if r and 3 in r:
-                            return {str(k): {"data": v} for k, v in r.items()}
-                    except Exception: pass
-                return None
-    except Exception: return None
-
-async def get_payload(access_token, open_id, platform, version, lang_code="en", device_id=None, device_profile=None, reported_ip=None, region="IND"):
-    if str(region).upper() != "IND":
-        # Match the supplied international generator's successful login payload.
-        # Support beyond tested regions remains experimental.
-        import guest_generator
-        raw = guest_generator.build_login_payload(access_token, open_id, str(region).upper())
-        encrypted = bytes.fromhex(encrypt_aes(raw.hex()))
-        return encrypted, encrypted
-    device_id = device_id or f"Google|{uuid.uuid4()}"
-    # The supplied reference defines MajorLogin only. Preserve the prior
-    # GetLoginData profile and its separate fields/serialization.
-    legacy_login = {
-        "3": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "4": "free fire", "5": 1,
-        "7": "1.134.14",
-        "8": "Android OS 14 / API-34 (UP1A.231005.007/E156BXXS6AYD4)",
-        "9": "Handheld", "10": "airtel", "11": "CarrierDataNetwork",
-        "12": 2340, "13": 1080, "14": "295",
-        "15": "ARM64 FP ASIMD AES | 2200 | 8", "16": 5586,
-        "17": "Mali-G57 MC2", "18": "OpenGL ES 3.2 v1.r38p1",
-        "19": device_id, "20": reported_ip or "27.61.46.111", "21": lang_code,
-        "22": f"{open_id}", "23": f"{platform}", "24": "Handheld",
-        "25": "samsung SM-A146B", "26": "IND", "29": f"{access_token}",
-        "30": 1, "41": "airtel", "42": "4G",
-        "57": "7428b253defc164018c604a1ebbfebdf",
-        "60": 108009, "61": 3859, "62": 5023, "64": 3987,
-        "65": 108009, "66": 3987, "67": 108009,
-        "70": 4, "73": 3,
-        "74": "/data/app/~~OlJmIW-Yzl-44x2WnJP4Nw==/com.garena.game.ffi-_eDk_pQQMiFk1YUeqwJBvQ==/lib/arm64",
-        "76": 3,
-        "77": "dd9d4c174e0472d34b7fd34bd5924bc9|/data/app/~~OlJmIW-Yzl-44x2WnJP4Nw==/com.garena.game.ffi-_eDk_pQQMiFk1YUeqwJBvQ==/base.apk",
-        "78": 3, "79": 2, "81": "64", "83": "2019121269",
-        "85": 3, "86": "OpenGLES2", "87": 8191, "88": int(platform),
-        "92": 9570, "93": "android",
-        "94": "KqsHT54jON6bxITmlrRyOrXWBqKqZ4BoqPzT/mhtriAfRt2dt7gC8pnAJfj11alcEUA5sD8BshSYQhxXT9RFmU6YzcI1FKK4MwxJcF4+kvelPD1H",
-        "95": 111207,
-        "96": "{\"cur_rate\":null,\"support_etc2\":false}",
-        "97": 1, "99": "4", "100": "4", "102": {},
-        "104": 11921, "105": 1,
-        "106": "https://dl-tata.freefireind.in/live/ABHotUpdates/|https://core-tata.freefireind.in/live/ABHotUpdates/|dff941d41e6e3a9e76f05ed71fdc8d87",
-        "107": "1.6168622e0868ddbd",
-    }
-    if device_profile is not None:
-        # Keep existing GetLoginData device overrides; the new MajorLogin uses them too.
-        width, height = device_profile['resolution']
-        legacy_login.update({'8': device_profile['os'], '12': int(width), '13': int(height),
-            '14': str(device_profile['dpi']), '15': device_profile['cpu'],
-            '17': device_profile['gpu'], '18': device_profile['renderer'],
-            '25': device_profile['model']})
-    send_getlogin = dict(legacy_login)
-    send_getlogin["90"] = "Coimbatore"
-    send_getlogin["91"] = "TN"
-    send_getlogin["99"] = "4"
-    send_getlogin["103"] = 1
-    major_fields = major_login_profile.build_fields(
-        open_id, access_token, device_id=device_id,
-        reported_ip=reported_ip or DEFAULT_REPORTED_IP, platform=platform,
-        device_profile=device_profile, event_time=legacy_login["3"])
-    p1 = major_login_profile.serialize(major_fields).hex()
-    p2 = create_proto(send_getlogin).hex()
-    return bytes.fromhex(encrypt_aes(p1)), bytes.fromhex(encrypt_aes(p2))
-
-def major_login_error_metadata(content, content_type):
-    """Describe a rejected response without emitting body text or credentials."""
-    known_types = {'application/json', 'text/plain', 'text/html', 'application/octet-stream', 'application/x-protobuf'}
-    mime = str(content_type or '').split(';', 1)[0].strip().lower()
-    mime = mime if mime in known_types else 'other/unknown'
-    kind = 'empty' if not content else 'non-json'
-    fields = []
-    if content and len(content) <= 4096:
-        try:
-            obj = json.loads(content)
-        except (ValueError, UnicodeDecodeError):
-            pass
-        else:
-            kind = 'json-object' if isinstance(obj, dict) else 'json-other'
-            if isinstance(obj, dict):
-                for name in ('code', 'error_code', 'status_code'):
-                    value = obj.get(name)
-                    if type(value) is int and -999999 <= value <= 999999:
-                        fields.append(f'{name}={value}')
-                if any(k in obj for k in ('message', 'error_description', 'error')):
-                    fields.append('error_text_present=yes (redacted)')
-    extra = ', '.join(fields) if fields else 'no safe numeric code'
-    return f'type={mime}, bytes={len(content)}, format={kind}, {extra}'
-
-
-async def major_login(payload, login_url, release_version, *, reference_profile=False):
-    url = f"{login_url.rstrip('/')}/MajorLogin"
-    hdrs = {"Accept": "*/*", "Authorization": "Bearer ",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "ReleaseVersion": f"{release_version}",
-            "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-            "X-GA": "v1 1", "X-GA-SV": str(int(time.time())),
-            "X-Unity-Version": "2018.4.12f1"}
-    if reference_profile:
-        # The supplied script fixes its IND endpoint, headers and 30s timeout.
-        url = major_login_profile.MAJOR_LOGIN_URL
-        hdrs = major_login_profile.major_login_headers()
-    try:
-        ctx = ssl.create_default_context()
-        if not reference_profile:
-            # Preserve the legacy non-IND transport policy in this update.
-            ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-        timeout = 30 if reference_profile else 15
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as s:
-            async with s.post(url, headers=hdrs, data=payload, ssl=ctx) as resp:
-                content = await resp.read()
-                if resp.status != 200:
-                    print_error(f"[LOGIN] MajorLogin: HTTP {resp.status}")
-                    print_error(f"[LOGIN] MajorLogin response: {major_login_error_metadata(content, resp.headers.get('Content-Type'))}")
-                    return None
-                if len(content) < 200:
-                    print_error("[LOGIN] MajorLogin: response too short to decode")
-                    return None
-                best = None; best_score = -1; best_off = 0
-                for off in [64, 0, 48, 32, 80, 16, 128, 8, 96, 60, 56, 40, 24, 20, 12, 4]:
-                    if off >= len(content): continue
-                    cb = content[off:]; cand = None
-                    try: cand = decode_protobuf_dict(cb)
-                    except Exception: cand = None
-                    if not cand:
-                        try:
-                            c2 = decode_protobuf_2(cb)
-                            if c2: cand = {str(k): {"data": v} for k, v in c2.items()}
-                        except Exception: cand = None
-                    if not cand: continue
-                    keys = set(cand.keys())
-                    has_jwt = ("8" in keys) or (8 in keys)
-                    has_url = ("10" in keys) or (10 in keys)
-                    score = len(cand) + (100 if has_jwt else 0) + (50 if has_url else 0)
-                    if score > best_score: best = cand; best_score = score; best_off = off
-                    if has_jwt and has_url: break
-                if not best or ("8" not in best and 8 not in best):
-                    print_error("[LOGIN] MajorLogin: response could not be decoded")
-                    return None
-                best["__RAW_HEX__"] = content.hex(); best["__OFFSET__"] = best_off
-                return best
-    except Exception as exc:
-        print_error(f"[LOGIN] MajorLogin: {type(exc).__name__}")
-        return None
-
-async def get_login_data(payload, jwt_token, server_url, release_version):
-    url = f"{server_url.rstrip('/')}/GetLoginData"
-    hdrs = {"Accept": "*/*", "Authorization": f"Bearer {jwt_token}",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "ReleaseVersion": f"{release_version}",
-            "User-Agent": "UnityPlayer/2018.4.12f1", "X-GA": "v1 1",
-            "X-GA-SV": str(int(time.time())), "X-Unity-Version": "2018.4.12f1"}
-    try:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
-            async with s.post(url, headers=hdrs, data=payload, ssl=ctx) as r:
-                if r.status != 200:
-                    print_error(f"[LOGIN] GetLoginData: HTTP {r.status}")
-                    return None
-                content = await r.read()
-                for off in [0, 64, 48, 32, 80, 16, 128, 8, 96, 112, 144, 160]:
-                    if off >= len(content): continue
-                    try:
-                        c = decode_protobuf_dict(content[off:])
-                        if c and (("14" in c and "32" in c) or (14 in c and 32 in c)): return c
-                    except Exception: pass
-                for off in [0, 64, 48, 32, 80, 16, 128, 8, 96]:
-                    if off >= len(content): continue
-                    try:
-                        c = decode_protobuf_dict(content[off:])
-                        if c and len(c) >= 3: return c
-                    except Exception: pass
-                for off in [0, 64, 48, 32, 80]:
-                    if off >= len(content): continue
-                    c = decode_protobuf_2(content[off:])
-                    if c and len(c) >= 3: return {str(k): {"data": v} for k, v in c.items()}
-        print_error("[LOGIN] GetLoginData: response could not be decoded")
-        return None
-    except Exception as exc:
-        print_error(f"[LOGIN] GetLoginData: {type(exc).__name__}")
-        return None
-
-async def get_player_personal_show(target_uid, jwt_token, server_url, release_version):
-    url = f"{server_url}/GetPlayerPersonalShow"
-    payload = bytes.fromhex(encrypt_aes(create_proto({"1": int(target_uid)}).hex()))
-    hdrs = {"authorization": f"Bearer {jwt_token}",
-            "host": server_url.replace("https://", "").split("/")[0],
-            "x-ga": "v1 1", "content-type": "application/x-www-form-urlencoded",
-            "releaseversion": f"{release_version}",
-            "user-agent": "UnityPlayer/2022.3.47f1", "accept": "*/*",
-            "x-unity-version": "2022.3.47f1"}
-    try:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as s:
-            async with s.post(url, headers=hdrs, data=payload, ssl=ctx) as r:
-                if r.status != 200: return None
-                return decode_protobuf_2(await r.read())
-    except Exception: return None
-
-def _extract_key_iv(res_json):
-    if "__RAW_HEX__" in res_json and "__OFFSET__" in res_json:
-        try:
-            raw = bytes.fromhex(res_json["__RAW_HEX__"])
-            off = int(res_json["__OFFSET__"])
-            rf = extract_raw_fields(raw[off:])
-            for kf, vf in [(22, 23), (24, 25), (6, 7)]:
-                k = rf.get(kf); v = rf.get(vf)
-                if isinstance(k, (bytes, bytearray)) and len(k) == 16 and \
-                   isinstance(v, (bytes, bytearray)) and len(v) == 16:
-                    return bytes(k), bytes(v)
-        except Exception: pass
-    found = {}
-    for k, v in res_json.items():
-        if str(k).startswith("__") or not isinstance(v, dict): continue
-        data = v.get("data")
-        if data is None: continue
-        raw = None
-        if isinstance(data, (bytes, bytearray)) and len(data) == 16: raw = bytes(data)
-        elif isinstance(data, str) and len(data) == 32:
-            try:
-                c = bytes.fromhex(data)
-                if len(c) == 16: raw = c
-            except Exception: pass
-        if raw and len(raw) == 16:
-            try: found[int(k)] = raw
-            except Exception: pass
-    if len(found) < 2: return None, None
-    for kf, vf in [(22, 23), (24, 25), (6, 7)]:
-        if kf in found and vf in found: return found[kf], found[vf]
-    sk = sorted(found.keys()); return found[sk[0]], found[sk[1]]
-
-async def send_majorlogin(data, release_version, server_url, *, region="IND"):
-    # Keep the alias consistent with get_payload's default IND profile.
-    return await major_login(data, server_url, release_version,
-                             reference_profile=(str(region).upper() == "IND"))
-
-async def send_getlogin(data, base_url, token, release_version):
-    return await get_login_data(data, token, base_url, release_version)
-
-# ═══════════════════════════ HTTP PING ═══════════════════════════
-async def send_ping(account_id, token, release_version, ping_url=None):
-    try:
-        try: acc = int(account_id)
-        except Exception: acc = 0
-        now_ms = int(time.time() * 1000)
-        payload = struct.pack("<Q", acc & 0xFFFFFFFFFFFFFFFF) + struct.pack("<Q", now_ms & 0xFFFFFFFFFFFFFFFF)
-        req_id = secrets.token_urlsafe(18)[:22]
-        hdrs = {
-            'accept': '*/*', 'accept-encoding': 'deflate, gzip',
-            'authorization': f'Bearer {token}',
-            'content-type': 'application/x-www-form-urlencoded',
-            'releaseversion': release_version,
-            'user-agent': 'UnityPlayer/2018.4.12f1',
-            'x-ga': 'v1 1', 'x-ga-sv': str(int(time.time())),
-            'x-railway-edge': 'sin1', 'x-railway-request-id': req_id,
-            'x-real-ip': PING_REAL_IP, 'x-request-start': str(now_ms),
-            'x-unity-version': '2018.4.12f1',
-        }
-        r = await client.post(str(ping_url or PING_URL), headers=hdrs, content=payload, timeout=PING_TIMEOUT)
-        return r.status_code == 200
-    except Exception: return False
-
-async def ping_worker(account_id, token, release_version, region="IND", ping_url=None):
-    if not ENABLE_HTTP_PING: return
-    uid_str = str(account_id); ok_count = 0; fails = 0
-    try:
-        await asyncio.sleep(5.0 + random.uniform(0, 2.0))
-        while True:
-            ok = await send_ping(uid_str, token, release_version, ping_url)
-            if ok: ok_count += 1; fails = 0
-            else: fails += 1
-            await asyncio.sleep(max(5.0, PING_INTERVAL + random.uniform(-3.0, 3.0)))
-    except asyncio.CancelledError: pass
-
-# ═══════════════════════════ TCP STARTUP ═══════════════════════════
-async def build_tcp_startup_packet(account_id, token, server_time, key, iv, region="IND", typ='OnLine'):
-    uid_hex = f"{int(account_id):016x}"
-    ts_hex = f"{int(server_time):08x}"
-    enc = (await aes_encrypt(token.encode(), key, iv)).hex()
-    enc_len = f"{len(enc)//2:08x}"
-    reg = str(region).upper() if region else "IND"
-    if typ == 'OnLine':
-        pfx = '7219' if reg == 'BD' else ('7214' if reg == 'IND' else '7215')
-        return f"{pfx}{uid_hex}{ts_hex}00000000{enc_len}{enc}"
-    pfx = '8119' if reg == 'BD' else ('8114' if reg == 'IND' else '8115')
-    return f"{pfx}{uid_hex}{ts_hex}{enc_len}{enc}"
-
-async def send_keep_alive(region="IND"):
-    try:
-        reg = str(region).upper() if region else "IND"
-        return bytes.fromhex("0219" if reg == "BD" else ("0214" if reg == "IND" else "0215"))
-    except Exception:
-        return bytes.fromhex("0215")
-
-# ═══════════════════════════ MATCH SEARCH PACKETS ═══════════════════════════
-BR_HEX = (
-    "080112800a0a010110013a110a044944433110aa011a064555524f50453a100a044944433210311a064555524f5045"
-    "40014a0801090a0b1219202758016291090a80013038384638324246303241393637363730323031303130303030"
-    "30303030303030303030313030303130303135303030323232463937454545304630303030303034363736323531"
-    "34303030303030303030303030303030303030303030303030303030303030303030303030306666303030303030"
-    "3030636163666131366410241afb02735d5e571400024a775d45414d1a041b1c001f11010449715f4243481a001e"
-    "1d071c1703004b1a4066785c524570735c51486775421b5c5a4c07504042685a63610816054e19025e7519600147"
-    "7c015165406370195f5547404e4550640103020f1304064863754268676c755f65576e40467e5f0a417a4701026d"
-    "675d6e73670b1108495a4c6a0b78470b740065645e525a057258425f584a447d4e6759440c11044e7c596d7f4b62"
-    "5f7d04055a47505c4e1d6b5b4107447d7201057d7f0f14084e430457674f7e517d72015172415d027473577c4d61"
-    "5f79535256780911030f4d5e027a797f614165067806505d53777750475e75064257076500460817014e741e7e50"
-    "78487e7a7c465e7669767153497064605a7376677773550d160148037e18675966787f4c42607a645f577e7b44"
-    "1b460776026b18685d0b110205490060020f70676175654674706671797f41067346677c4e06585e780f15074c57"
-    "047b40517075415f6364027259674b5b0166407f7340600407770a22047a5d5c52300b3a0a167305067162727516"
-    "134208312e3133302e3232480350015ae90403626253513635686e556f4e36416456324b796f566c636f47777648"
-    "4f624e56526c4d727073504b4f43654177616848494176795556497273743752737149734a7a786b324752526837"
-    "7a2f637664626d504f6a73552f79626d38547a4c69586d2f474351696d494b53486833447955726f39515152756c"
-    "34545350626d6d624b7949565937545671577059455372323646572f59624578507338514f706d317372785455736c"
-    "30796a434144444d4f34616a654b615753366361496c554b4963797a494e396d52516f715277687939797257476d"
-    "337a644345337a6a61436f492f5a585233656f65365a42647a64677654636b6b665733356e4d4c6a6a56507256"
-    "4b6433523172756174394e50514150724a5546627859696c4c5a3859707336654d5447666b6649793574666a526c"
-    "314d4648706b51774c6373374439656378566c41636f374e664f6d2b30654756466c443474447870677138553359"
-    "5973587645384842502f70666c767a737138316a32524f4d7857437556445442492f684735625462773166456e42"
-    "49725162762b636144775147696f74554e316d4c4b77734379456f4766706746614251457645672b736a764c4c78"
-    "704743334c304a5344532f74526169504354553344374e6249306547516651622f5a466f4c36455630775a324d6f"
-    "583932414c572f5049752f56634663584e70596b356f7966326151416a536971486a2f363276354843644f525551"
-    "303578754e6171795251625653704654303137655237675255636b4966366c6f447476342b514e4a4670766d7475"
-    "7077707774396a5a5974437a4b56743657726d6e36785837706658456251555434684f3758a201050803108703a2"
-    "01050804108103a20105080510c001a20105081d10cc01a2010408161078a20105080e10af01a201020815"
-)
-
-async def start_game_battle_royale(region, client_version, writer, key, iv):
-    packet = bytes.fromhex(BR_HEX)
-    if _START_MATCH_PROTO is not None:
-        try:
-            proto = _START_MATCH_PROTO.StartMatch(); proto.ParseFromString(packet)
-            reg = str(region).upper() if region else "IND"
-            if hasattr(proto.main, 'region_list') and len(proto.main.region_list) > 0:
-                proto.main.region_list[0].region = reg
-                if len(proto.main.region_list) > 1:
-                    proto.main.region_list[1].region = reg
-            if hasattr(proto.main, 'client_version'):
-                proto.main.client_version.remote_version = client_version
-            packet = proto.SerializeToString()
-        except Exception: pass
-    enc = (await aes_encrypt(packet, key, iv)).hex()
-    plen = len(enc) // 2
-    hl = hex(plen)[2:]
-    hl = hl if len(hl) > 1 else "0" + hl
-    reg = str(region).upper() if region else "IND"
-    pfx = "031500" if reg == "ID" else ("031400" if reg == "IND" else "031500")
-    final = pfx + "0" * (6 - len(hl)) + hl + enc
-    writer.write(bytes.fromhex(final)); await writer.drain()
-    print_info(f"[BR] search sent ({plen}B) R={reg}")
-
-# ═══════════════════════════ UDP HELPERS ═══════════════════════════
-async def has_ssan_zig(n):
-    z = (n << 1) & 0xFFFFFFFFFFFFFFFF
-    out = bytearray()
-    while z >= 0x80: out.append((z & 0x7F) | 0x80); z >>= 7
-    out.append(z); return bytes(out)
-
-async def uleb_encode(n):
-    out = bytearray()
-    while True:
-        b = n & 0x7F; n >>= 7
-        if n: b |= 0x80
-        out.append(b)
-        if not n: break
-    return bytes(out)
-
-def uleb_encode_sync(n: int) -> bytes:
-    return encode_varint(n)
-
-def zigzag_encode(n: int) -> bytes:
-    z = (n << 1) if n >= 0 else ((-n) << 1) - 1
-    return uleb_encode_sync(z)
-
-async def tea_enc(v0, v1, k0, k1, k2, k3):
-    s = 0
-    for _ in range(_ROUNDS):
-        s = (s + _DELTA) & 0xFFFFFFFF
-        v0 = (v0 + (((((v1<<4)&0xFFFFFFFF)+k0)&0xFFFFFFFF ^ ((v1+s)&0xFFFFFFFF) ^ (((v1>>5)+k1)&0xFFFFFFFF)))) & 0xFFFFFFFF
-        v1 = (v1 + (((((v0<<4)&0xFFFFFFFF)+k2)&0xFFFFFFFF ^ ((v0+s)&0xFFFFFFFF) ^ (((v0>>5)+k3)&0xFFFFFFFF)))) & 0xFFFFFFFF
-    return v0, v1
-
-async def tea_dec(v0, v1, k0, k1, k2, k3):
-    s = (_DELTA * _ROUNDS) & 0xFFFFFFFF
-    for _ in range(_ROUNDS):
-        v1 = (v1 - (((((v0<<4)&0xFFFFFFFF)+k2)&0xFFFFFFFF ^ ((v0+s)&0xFFFFFFFF) ^ (((v0>>5)+k3)&0xFFFFFFFF)))) & 0xFFFFFFFF
-        v0 = (v0 - (((((v1<<4)&0xFFFFFFFF)+k0)&0xFFFFFFFF ^ ((v1+s)&0xFFFFFFFF) ^ (((v1>>5)+k1)&0xFFFFFFFF)))) & 0xFFFFFFFF
-        s = (s - _DELTA) & 0xFFFFFFFF
-    return v0, v1
-
-async def tea_cbc_encrypt(padded, key_bytes):
-    k0,k1,k2,k3 = (struct.unpack_from("<I", key_bytes, o)[0] for o in (0,4,8,12))
-    out = bytearray(len(padded)); pc = bytearray(8); pi = bytearray(8)
-    for i in range(0, len(padded), 8):
-        x = bytearray(8)
-        for j in range(8): x[j] = padded[i+j] ^ pc[j]
-        e0,e1 = await tea_enc(struct.unpack_from("<I", x, 0)[0],
-                              struct.unpack_from("<I", x, 4)[0], k0,k1,k2,k3)
-        enc = bytearray(8)
-        struct.pack_into("<I", enc, 0, e0); struct.pack_into("<I", enc, 4, e1)
-        for j in range(8): out[i+j] = enc[j] ^ pi[j]
-        pc[:] = out[i:i+8]; pi[:] = x
-    return bytes(out)
-
-async def tea_cbc_decrypt(body, key_bytes):
-    k0,k1,k2,k3 = (struct.unpack_from("<I", key_bytes, o)[0] for o in (0,4,8,12))
-    out = bytearray(len(body)); pi = bytearray(8); pc = bytearray(8)
-    x = bytearray(8); dec = bytearray(8)
-    for i in range(0, len(body), 8):
-        for j in range(8): x[j] = body[i+j] ^ pi[j]
-        d0,d1 = await tea_dec(struct.unpack_from("<I", x, 0)[0],
-                              struct.unpack_from("<I", x, 4)[0], k0,k1,k2,k3)
-        struct.pack_into("<I", dec, 0, d0); struct.pack_into("<I", dec, 4, d1)
-        for j in range(8): out[i+j] = dec[j] ^ pc[j]
-        pc[:] = body[i:i+8]; pi[:] = dec
-    return bytes(out)
-
-async def build_padded(content):
-    pad_len = (8 - (len(content) + 10) % 8) % 8
-    return bytes([pad_len, 0, 0]) + b"\x00" * pad_len + content + b"\x00" * 7
-
-async def encode_header(layout, so, cmd, oid, flags, length, k, v80):
-    out = bytearray()
-    for code in layout:
-        val = {0:so, 1:cmd, 2:oid, 3:flags, 4:length}[code]
-        if _FIELD_SIZES[code] == 1: out.append((val & 0xFF) ^ k)
-        else:
-            v = ((val & 0xFFFF) ^ v80) & 0xFFFF
-            out.append(v & 0xFF); out.append((v >> 8) & 0xFF)
-    return bytes(out)
-
-async def crc7_buff(crc, buf):
-    c = crc & 0x7F
-    for b in buf: c = CRC7_TABLE[((2*(c & 0xFF)) ^ (b & 0xFF)) & 0xFF] & 0x7F
-    return c & 0x7F
-
-async def sv_frame(msg_key, layout, so, cmd, oid, flags, content, key, encrypted=True):
-    k = key[0]; v80 = ((k << 8) | k) & 0xFFFF
-    body = await tea_cbc_encrypt(await build_padded(content), key) if encrypted else content
-    hdr = bytearray([msg_key, 0]) + await encode_header(layout, so, cmd, oid, flags, len(body), k, v80)
-    pkt = bytearray(hdr + body)
-    pkt[1] = await crc7_buff(0, bytes(pkt[2:])) & 0x7F
-    return bytes(pkt)
-
-async def build_packet(msg_key, layout, so, cmd, oid, flags, content, key, encrypted=True):
-    k = key[0]; v80 = ((k << 8) | k) & 0xFFFF
-    body = await tea_cbc_encrypt(await build_padded(content), key) if encrypted else content
-    hdr = bytearray([msg_key, 0])
-    for code in layout:
-        val = {0:so, 1:cmd, 2:oid, 3:flags, 4:len(body)}[code]
-        if _FIELD_SIZES[code] == 1: hdr.append((val & 0xFF) ^ k)
-        else:
-            v = ((val & 0xFFFF) ^ v80) & 0xFFFF
-            hdr.append(v & 0xFF); hdr.append((v >> 8) & 0xFF)
-    pkt = bytearray(hdr + body)
-    pkt[1] = await crc7_buff(0, bytes(pkt[2:])) & 0x7F
-    return bytes(pkt)
-
-async def layouts_from_mask(mask):
-    ru = [int(c) for c in str(mask).strip()]
-    nr = [c for c in ru if c != 2]
-    return ru, nr
-
-async def build_hello_packet(text, key, layout):
-    data = text.encode("utf-8")
-    if len(data) > 25: raise ValueError("too long")
-    content = b"\x10\x00\x00\x00" + data + b"\x00" * (29 - 4 - len(data))
-    k = key[0] if key else 10
-    v80 = ((k << 8) | k) & 0xFFFF
-    layout = [int(c) for c in str(layout).strip()] if isinstance(layout, str) else list(layout)
-    padded = await build_padded(content)
-    enc_body = await tea_cbc_encrypt(padded, key)
-    hdr = await encode_header(layout, 1, 1, 0, 1, len(enc_body), k, v80)
-    pkt = bytearray([0x63, 0x00]) + hdr + enc_body
-    pkt[1] = await crc7_buff(0, pkt[2:]) & 0x7F
-    return bytes(pkt).hex()
-
-async def classify(frame):
-    cmd = frame["cmd"]
-    name = MESSAGE_ID_TO_NAME.get(cmd, f"UNKNOWN_{cmd}")
-    if name == "UDP_HELLO": return "HELLO"
-    if name == "UDP_ACK": return "ACK"
-    if name == "UDP_PING": return "PING"
-    if name == "RUDP_JOIN_MATCH": return "JOIN_MATCH"
-    if name.startswith("RUDP_"): return name
-    if name.startswith("UDP_"): return name
-    return "DATA"
-
-async def reply_for(frame, key, mask, ack_key=0x68, ping_key=0x6D, hello_key=0x5B, ack_style="short"):
-    _, nr = await layouts_from_mask(mask)
-    typ = await classify(frame)
-    if typ == "HELLO":
-        if ack_style == "echo":
-            content = frame["content"] if frame["content"] else b"\x10\x00\x00\x00"
-            return typ, await build_packet(hello_key, nr, 1, 1, None, 1, content, key)
-        return typ, await build_packet(ack_key, nr, 0, 2, None, 1, b"\x01\x00", key)
-    if typ == "ACK":
-        content = frame["content"] if frame["content"] else b"\x01\x00"
-        return typ, await build_packet(ack_key, nr, 0, 2, None, 1, content, key)
-    if typ == "PING":
-        c = frame["content"]
-        counter = c[:4] if len(c) >= 4 else c
-        return typ, await build_packet(ping_key, nr, 0, 3, None, 0, counter + b"\x00\x00\x00", key, encrypted=False)
-    if typ == "JOIN_MATCH":
-        return typ, await build_packet(ack_key, nr, 0, 2, None, 1, b"\x02\x00", key)
-    return typ, None
-
-async def keepalive_ping(sock, ip, port, key_bytes, mask, stop_event):
-    nr = (await layouts_from_mask(mask))[1]
-    ping_keys = [0x66, 0x6D, 0x69, 0x6C, 0x6B, 0x6E, 0x6F, 0x70]
-    loop = asyncio.get_event_loop(); i = 0
-    while not stop_event.is_set():
-        pk = ping_keys[i % len(ping_keys)]
-        counter = int(time.time() * 1000) & 0xFFFFFFFF
-        pkt = await build_packet(pk, nr, 0, 3, None, 0, struct.pack("<I", counter) + b"\x00\x00\x00",
-                                 key_bytes, encrypted=False)
-        try: await loop.sock_sendto(sock, pkt, (ip, port))
-        except Exception: pass
-        i += 1
-        try: await asyncio.wait_for(stop_event.wait(), timeout=bypass_packet_jitter(3.0, 0.4))
-        except asyncio.TimeoutError: pass
-
-async def try_header(buf, layout, k, v80):
-    off = 2; out = {}
-    for code in layout:
-        size = _FIELD_SIZES[code]
-        if off + size > len(buf): return None
-        out[_FIELD_NAMES[code]] = ((buf[off] ^ k) if size == 1
-                                    else ((buf[off] | (buf[off+1] << 8)) ^ v80) & 0xFFFF)
-        off += size
-    out["headerLen"] = off
-    return out
-
-async def oicq_unpad(padded):
-    if not padded or len(padded) < 8: return None
-    if not all(padded[-1-i] == 0 for i in range(7)): return None
-    pad_len = padded[0] & 0x07
-    s = 3 + pad_len; e = len(padded) - 7
-    return padded[s:e] if s < e else b""
-
-async def decode_packet(packet, key, mask=None):
-    data = bytes(packet) if isinstance(packet, bytes) else bytes.fromhex(packet)
-    if len(data) < 8: return None
-    k = key[0]; v80 = ((k << 8) | k) & 0xFFFF
-    crc_ok = (data[1] & 0x7F) == await crc7_buff(0, data[2:])
-    candidates = []
-    if mask:
-        ru, nr = await layouts_from_mask(mask)
-        layouts = [("RUDP", ru), ("nonRUDP", nr)]
-    else:
-        layouts = [("RUDP", list(p)) for p in itertools.permutations([0,1,2,3,4])]
-        layouts += [("nonRUDP", list(p)) for p in itertools.permutations([0,1,3,4])]
-    for kind, layout in layouts:
-        f = await try_header(data, layout, k, v80)
-        if not f: continue
-        if f["flags"] > 7 or f["sendOption"] > 7: continue
-        if f["length"] != len(data) - f["headerLen"]: continue
-        body = data[f["headerLen"]:f["headerLen"]+f["length"]]
-        content = None
-        if f["flags"] & 1:
-            if len(body) < 8 or len(body) % 8 != 0: continue
-            padded = await tea_cbc_decrypt(body, key)
-            content = await oicq_unpad(padded)
-            if content is None: continue
-        else: content = body
-        score = (1 if crc_ok else 0) + (1 if content is not None else 0)
-        candidates.append({"kind":kind, "layout":layout, "headerLen":f["headerLen"],
-            "msgKey":data[0], "cmd":f["cmd"], "flags":f["flags"],
-            "sendOption":f["sendOption"], "orderId":f.get("orderId"),
-            "length":f["length"], "content":content, "crcOk":crc_ok,
-            "score":score, "total":len(data)})
-    if not candidates: return None
-    candidates.sort(key=lambda c: c["score"], reverse=True)
-    return candidates[0]
-
-async def build_match_startup_packets(token, udp_key, match_code, account_id, block_val,
-                                      server_ip="", region="IND", client_version="2.133.21",
-                                      client_version_code="2019118527", access_token="",
-                                      mode_id=BR_MODE_ID, map_id=BR_MAP_ID):
-    token = token.strip()
-    udp_key = bytes.fromhex(udp_key)
-    match_code = [int(ch) for ch in str(match_code).strip()]
-    thunder_jwt = token[:660] if len(token) > 660 else token
-    sharma_jwt = token[660:] if len(token) > 660 else ""
-    eth = thunder_jwt.encode() if isinstance(thunder_jwt, str) else thunder_jwt
-    esh = sharma_jwt.encode() if isinstance(sharma_jwt, str) else sharma_jwt
-    garena420 = await has_ssan_zig(len(eth)) + eth
-    reg = str(region).upper() if region else "IND"
-    csoversea_block = bytes.fromhex(
-        "ca0163736f7665727365612e7374726f6e67686f6c642e66726565666972656d6f62696c652e636f6d"
-        "3b302e302e302e303b33342e3132362e37362e34353b33342e38372e3137372e31343b33342e38372e"
-        "3137302e3233303b33352e3138352e3138332e35370000000000000100000000000000000000000001"
-        "00000800000100000000000100a8a2d7bebd8d8bdf110200")
-    mid = bytes.fromhex('0000000001000102030101') + await has_ssan_zig(len(reg)) + reg.encode()
-    mid += bytes.fromhex('0001030003000004')
-    mid += await has_ssan_zig(len(client_version)) + client_version.encode()
-    mid += await has_ssan_zig(len(client_version_code)) + client_version_code.encode()
-    mid += csoversea_block
-    clean_ip = server_ip.split(':')[0] if server_ip else "0.0.0.0"
-    mid += await has_ssan_zig(len(clean_ip)) + clean_ip.encode()
-    if access_token:
-        clean_acc = access_token.strip()
-        mid += await has_ssan_zig(len(clean_acc)) + clean_acc.encode()
-    mid += await has_ssan_zig(len(esh)) + esh
-    tg = (await uleb_encode(int(account_id)) + await uleb_encode(int(block_val)) +
-          await uleb_encode(1) + await uleb_encode(int(mode_id)) +
-          await uleb_encode(int(block_val)) + await uleb_encode(int(map_id)) + mid)
-    process = await sv_frame(0x5E, match_code, 2, 447, 0, 1, garena420, udp_key)
-    loading = await sv_frame(0x5A, match_code, 2, 448, 1, 1, tg, udp_key)
-    return process.hex(), loading.hex()
-
-# ═══════════════════════════ MOVEMENT ═══════════════════════════
-def crc7_sync(data: bytes) -> int:
-    c = 0
-    for b in data:
-        c = CRC7_TABLE[((2 * (c & 0xFF)) ^ (b & 0xFF)) & 0xFF] & 0x7F
-    return c & 0x7F
-
-def build_movement_packet_2001(key_bytes, msg_key, player_state, x, y, z,
-                                tick, counter, move_state, account_uid,
-                                room_code, phase="game"):
-    if phase == "game":
-        TAIL = (b"\x00" * 7 + b"\x93\xca\xd5\xf9\x0b" + b"\x8e\xfe\xfc\xf7\x0b"
-                + b"\xf4\xe0\xfe\xf7\x03" + b"\x00\x00")
-    else:
-        TAIL = (b"\x00" * 7 + b"\xbd\xb6\xe1\xf3\x03" + b"\x00"
-                + b"\xc4\xb6\xe1\xfb\x0b" + b"\x00\x00")
-    body = bytearray()
-    body += uleb_encode_sync(int(account_uid))
-    body += uleb_encode_sync(int(player_state))
-    body += zigzag_encode(int(x))
-    body += zigzag_encode(int(y))
-    body += zigzag_encode(int(z))
-    body += uleb_encode_sync(0)
-    body += uleb_encode_sync(int(move_state))
-    body += TAIL
-    body += uleb_encode_sync(int(tick) & 0xFFFF)
-    body += b"\x00\x00\x00"
-    body += uleb_encode_sync(int(counter) & 0xFFFF)
-    body = bytes(body)
-    k = key_bytes[0]; v80 = ((k << 8) | k) & 0xFFFF
-    h = bytearray()
-    h.append(msg_key & 0xFF); h.append(0x00); h.append(0x00 ^ k)
-    h += ((2001 ^ v80) & 0xFFFF).to_bytes(2, "little")
-    h += ((len(body) ^ v80) & 0xFFFF).to_bytes(2, "little")
-    h.append(0x00 ^ k)
-    h[1] = crc7_sync(bytes(h[2:]) + body) & 0x7F
-    return bytes(h) + body
-
-class MovementTracker:
-    PLAYER_STATE = {"idle": 0, "walk": 1, "run": 2, "sprint": 3,
-                    "jump": 4, "crouch": 5, "prone": 6}
-
-    def __init__(self, pattern="circle", radius=180):
-        self.pattern = pattern
-        self.radius = int(radius)
-        self.tick = 0
-        self.counter = 0
-        self.angle = random.uniform(0, 6.2832)
-        self.speed_multiplier = 1.0
-        self.dir_flip = 1
-        self._next_speed_roll = time.time()
-        self.state = "walk"
-        self.state_start = time.time()
-        self.state_duration = random.uniform(2.0, 4.0)
-        self.curr_x = 0; self.curr_y = 0; self.curr_z = 0
-        self.target_pos = None
-        self._roll_new_speed()
-
-    def set_target(self, x, y, z):
-        self.target_pos = (x, y, z)
-        self.state = "sprint"
-        self.state_duration = 10.0
-
-    def _roll_new_speed(self):
-        try:
-            lo, hi = float(MOVEMENT_SPEED_MIN), float(MOVEMENT_SPEED_MAX)
-            if hi < lo: lo, hi = hi, lo
-            self.speed_multiplier = round(random.uniform(lo, hi), 2)
-        except Exception:
-            self.speed_multiplier = 1.0
-        self._next_speed_roll = time.time() + MOVEMENT_UPDATE_SPEED_EVERY
-
-    def _pick_next_state(self):
-        r = random.random()
-        ci = MOVEMENT_STATE_IDLE_CHANCE
-        cw = ci + MOVEMENT_STATE_WALK_CHANCE
-        cr = cw + MOVEMENT_STATE_RUN_CHANCE
-        cs = cr + MOVEMENT_STATE_SPRINT_CHANCE
-        cj = cs + MOVEMENT_STATE_JUMP_CHANCE
-        cc = cj + MOVEMENT_STATE_CROUCH_CHANCE
-        if r < ci: return "idle", random.uniform(0.6, 1.6)
-        if r < cw: return "walk", random.uniform(1.6, 3.0)
-        if r < cr: return "run", random.uniform(2.0, 4.0)
-        if r < cs: return "sprint", random.uniform(1.2, 2.5)
-        if r < cj: return "jump", random.uniform(0.35, 0.65)
-        if r < cc: return "crouch", random.uniform(1.2, 2.5)
-        return "prone", random.uniform(1.5, 3.5)
-
-    def _generate_movement(self):
-        if self.target_pos:
-            tx, ty, tz = self.target_pos
-            dx = tx - self.curr_x; dy = ty - self.curr_y; dz = tz - self.curr_z
-            dist = (dx*dx + dy*dy + dz*dz) ** 0.5
-            if dist > 50:
-                speed = 80
-                self.curr_x += int(speed * dx / dist)
-                self.curr_y += int(speed * dy / dist)
-                self.curr_z += int(speed * dz / dist)
-                self.state = "sprint"
-                return self.curr_x, self.curr_y, self.curr_z, 0x0F
-            self.curr_x = tx; self.curr_y = ty; self.curr_z = tz
-            self.target_pos = None; self.state = "idle"
-            return self.curr_x, self.curr_y, self.curr_z, 0x0F
-        if (self.pattern or "circle").lower() == "circle":
-            self.angle += 0.35 * self.dir_flip
-            if self.angle > 6.2832: self.angle -= 6.2832
-            elif self.angle < 0: self.angle += 6.2832
-            x = int(self.radius * random.uniform(0.9, 1.1) * (1.0 if self.angle % 3.14 < 1.57 else -1.0))
-            y = int(self.radius * random.uniform(0.4, 0.6))
-            z = int(self.radius * random.uniform(0.9, 1.1) * (1.0 if self.angle % 6.28 < 3.14 else -1.0))
-            self.curr_x = x; self.curr_y = y; self.curr_z = z
-            return x, y, z, 0x0F
-        self.curr_x = random.randint(-self.radius, self.radius)
-        self.curr_y = random.randint(-40, 40)
-        self.curr_z = random.randint(-self.radius, self.radius)
-        return self.curr_x, self.curr_y, self.curr_z, random.choice([0x01, 0x02, 0x04, 0x08, 0x0F])
-
-    def next(self):
-        now = time.time()
-        if now >= self._next_speed_roll: self._roll_new_speed()
-        if now - self.state_start > self.state_duration:
-            self.state, self.state_duration = self._pick_next_state()
-            self.state_start = now
-        self.tick = (self.tick + 1) & 0xFFFFFFFF
-        self.counter = (self.counter + 1) & 0xFFFFFFFF
-        ps = self.PLAYER_STATE.get(self.state, 1)
-        if self.state in ("idle", "crouch", "prone") and not self.target_pos:
-            x, y, z, move_state = self.curr_x, self.curr_y, self.curr_z, 0
-        else:
-            x, y, z, move_state = self._generate_movement()
-        return ps, x, y, z, move_state, self.tick, self.counter, self.speed_multiplier, self.state
-
-async def movement_worker(sock, ip, port, udp_key_bytes, match_code, account_id,
-                          stop_event, match_index, tracker):
-    loop = asyncio.get_event_loop(); addr = (ip, port)
-    sent = 0
-    try:
-        await asyncio.sleep(random.uniform(2.5, 3.5))
-        while not stop_event.is_set():
-            try:
-                ps, x, y, z, ms, tick, cnt, sm, st = tracker.next()
-                pkt = build_movement_packet_2001(udp_key_bytes, 0x6B, ps, x, y, z,
-                                                 tick, cnt, ms, account_id, match_code, phase="game")
-                await loop.sock_sendto(sock, pkt, addr)
-                sent += 1
-                base = MOVEMENT_TICK_MS / 1000.0
-                try: smx = max(0.7, min(float(sm), 1.6))
-                except Exception: smx = 1.0
-                wait = max(0.10, min(base / smx, 0.40))
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=wait); break
-                except asyncio.TimeoutError: pass
-            except asyncio.CancelledError: break
-            except Exception: await asyncio.sleep(0.5)
-    except asyncio.CancelledError: pass
-    print_info(f"[MOVE] #{match_index} STOPPED | total sent={sent}")
-
-
-
-# ═══════════════════════════ PLAY GAME ═══════════════════════════
-async def play_game(server_ip_port, thunder, sharma, udp_key, match_code,
-                    account_id, player_region, client_version, key, iv,
-                    match_index, on_match_complete=None):
-    t0 = time.time()
-    ping_task = move_task = None
-    sock = None
-    ping_stop = asyncio.Event(); move_stop = asyncio.Event()
-    uid_str = str(account_id); completed = False; died = False
-    tracker = MovementTracker(pattern=MOVEMENT_PATTERN, radius=MOVEMENT_RADIUS)
-    try:
-        ip, port = server_ip_port.split(":"); port = int(port)
-        rip = await resolve_host_cloudflare(ip)
-        loop = asyncio.get_event_loop()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try: sock.bind(('0.0.0.0', 0))
-        except Exception: pass
-        optimize_udp_socket(sock); sock.setblocking(False)
-        udp_key_bytes = bytes.fromhex(udp_key)
-        await asyncio.sleep(bypass_hello_delay())
-        hello = await build_hello_packet(f"{account_id}_2585", udp_key_bytes, match_code)
-        await loop.sock_sendto(sock, bytes.fromhex(hello), (rip, port))
-        ack_state = "waiting_for_hello_reply"
-        thunder_sent = False; join_match_rcv = False; local_closed = False
-        send_lock = asyncio.Lock(); workers_started = False
-        ping_task = asyncio.create_task(keepalive_ping(sock, rip, port, udp_key_bytes, match_code, ping_stop))
-        last_activity = time.time()
-        print_colored(f"[MATCH #{match_index}] UDP -> {server_ip_port}", Colors.MAGENTA)
-
-        async def start_workers():
-            nonlocal move_task, workers_started
-            if workers_started: return
-            workers_started = True
-            if ENABLE_SPEED_MOVEMENT:
-                move_task = asyncio.create_task(movement_worker(sock, rip, port, udp_key_bytes, match_code,
-                                                                account_id, move_stop, match_index, tracker))
-                print_success(f"[MOVE] #{match_index} started | {MOVEMENT_PATTERN}")
-
-        async def send_startup():
-            nonlocal ack_state, thunder_sent
-            if thunder_sent: return
-            async with send_lock:
-                if thunder_sent: return
-                try:
-                    await loop.sock_sendto(sock, bytes.fromhex(thunder), (rip, port))
-                    thunder_sent = True
-                    await asyncio.sleep(bypass_jitter(0.1, 0.05))
-                    _, nr = await layouts_from_mask(match_code)
-                    ack = await build_packet(0x68, nr, 0, 2, None, 1, b"\x01\x00", udp_key_bytes)
-                    await loop.sock_sendto(sock, ack, (rip, port))
-                    await asyncio.sleep(bypass_jitter(0.2, 0.05))
-                    await loop.sock_sendto(sock, bytes.fromhex(sharma), (rip, port))
-                    ack_state = "thunder_sharma_sent"
-                    print_success(f"[MATCH #{match_index}] Startup delivered")
-                    await start_workers()
-                except Exception as e: print_error(f"[MATCH #{match_index}] startup: {e}")
-
-        while not local_closed:
-            if time.time() - t0 > MAX_MATCH_DURATION:
-                completed = True; break
-            if ack_state != "thunder_sharma_sent" and (time.time() - t0) > HANDSHAKE_TIMEOUT:
-                print_warning(f"[MATCH #{match_index}] Handshake timeout")
-                break
-            try:
-                resp, saddr = await asyncio.wait_for(loop.sock_recvfrom(sock, 65535), timeout=1.5)
-                if resp:
-                    last_activity = time.time()
-                    frame = await decode_packet(resp, udp_key_bytes, match_code)
-                    if frame:
-                        pt = await classify(frame)
-
-                        if frame['cmd'] == 2014:
-                            try:
-                                content = frame["content"]
-                                if content:
-                                    off = 0
-                                    enemy_uid, off = decode_varint(content, off)
-                                    ex, off = decode_varint(content, off)
-                                    ey, off = decode_varint(content, off)
-                                    ez, off = decode_varint(content, off)
-                                    ex = decode_zigzag(ex); ey = decode_zigzag(ey); ez = decode_zigzag(ez)
-                                    if str(enemy_uid) != uid_str:
-                                        tracker.set_target(ex, ey, ez)
-                            except Exception: pass
-                            continue
-
-                        if frame['cmd'] in [103, 107]:
-                            if not died:
-                                print_warning(f"[MATCH #{match_index}] Died/Ended cmd={frame['cmd']} -> requeue")
-                                died = True; completed = True
-                                move_stop.set()
-                            local_closed = True; continue
-
-                        if frame['cmd'] == 101:
-                            try:
-                                _, nr = await layouts_from_mask(match_code)
-                                a = await build_packet(0x68, nr, 0, 2, None, 1, b"\x01\x00", udp_key_bytes)
-                                await loop.sock_sendto(sock, a, saddr)
-                            except Exception: pass
-                            continue
-                        if pt in ["ACK", "PING", "HELLO", "JOIN_MATCH"]:
-                            if pt == "HELLO" and ack_state == "waiting_for_hello_reply":
-                                _, r = await reply_for(frame, udp_key_bytes, match_code, ack_style="short")
-                                if r: await loop.sock_sendto(sock, r, saddr)
-                                ack_state = "ack_sent_waiting"
-                            elif pt == "ACK":
-                                if ack_state == "waiting_for_hello_reply":
-                                    _, r = await reply_for(frame, udp_key_bytes, match_code)
-                                    if r: await loop.sock_sendto(sock, r, saddr)
-                                    ack_state = "ready_to_send_thunder"
-                                elif ack_state == "ack_sent_waiting":
-                                    ack_state = "ready_to_send_thunder"
-                                else:
-                                    _, r = await reply_for(frame, udp_key_bytes, match_code)
-                                    if r: await loop.sock_sendto(sock, r, saddr)
-                            elif pt == "PING":
-                                _, r = await reply_for(frame, udp_key_bytes, match_code)
-                                if r: await loop.sock_sendto(sock, r, saddr)
-                            elif pt == "JOIN_MATCH" and not join_match_rcv:
-                                _, r = await reply_for(frame, udp_key_bytes, match_code)
-                                if r: await loop.sock_sendto(sock, r, saddr); join_match_rcv = True
-            except asyncio.TimeoutError:
-                if ack_state == "ready_to_send_thunder" and not thunder_sent:
-                    await send_startup()
-                elif ack_state == "waiting_for_hello_reply":
-                    if (time.time() - last_activity) > 7.0:
-                        try:
-                            hp = await build_hello_packet(f"{account_id}_2585", udp_key_bytes, match_code)
-                            await loop.sock_sendto(sock, bytes.fromhex(hp), (rip, port))
-                        except Exception: pass
-                        last_activity = time.time()
-                elif ack_state == "thunder_sharma_sent":
-                    if (time.time() - last_activity) > MATCH_IDLE_TIMEOUT:
-                        print_success(f"[MATCH #{match_index}] Finished naturally")
-                        completed = True; break
-                continue
-            except BlockingIOError: await asyncio.sleep(0.05)
-            except OSError: await asyncio.sleep(0.5); continue
-            except Exception: await asyncio.sleep(0.5); continue
-            if ack_state == "ready_to_send_thunder" and not thunder_sent:
-                try: await send_startup()
-                except Exception: pass
-        return f"match #{match_index} finished"
-    except Exception as e:
-        print_error(f"[MATCH #{match_index}] {e}"); return f"match #{match_index} error"
-    finally:
-        if completed:
-            try: bot_state.increment_match(uid_str)
-            except Exception: pass
-            if on_match_complete:
-                try: asyncio.create_task(on_match_complete())
-                except Exception: pass
-        move_stop.set()
-        for t in (move_task,):
-            if t:
-                try: await asyncio.wait_for(t, timeout=2.0)
-                except Exception:
-                    t.cancel()
-                    try: await t
-                    except Exception: pass
-        ping_stop.set()
-        if ping_task:
-            ping_task.cancel()
-            try: await ping_task
-            except asyncio.CancelledError: pass
-        if sock:
-            try: sock.close()
-            except Exception: pass
-        rem = await _dec_match(uid_str)
-        print_info(f"[MATCH #{match_index}] Closed. UID:{rem}")
-        try: bot_state.update_status(uid_str, "IN_MATCH" if rem > 0 else "IN_QUEUE", rem)
-        except Exception: pass
-
-# ═══════════════════════════ SOCIAL PACKETS ═══════════════════════════
-async def _process_social_packet(raw_bytes, account_data, tag="MAIN"):
-    try:
-        hex_data = raw_bytes.hex()
-        candidates = []
-        if len(raw_bytes) >= 6:
-            plen = raw_bytes[4]
-            if 0 < plen <= (len(raw_bytes) - 5):
-                try:
-                    inner = bytes(raw_bytes[5:5 + plen])
-                    d0 = decode_protobuf_dict(inner) or _wrap_manual(inner)
-                    if d0: candidates.append((5, d0))
-                except Exception: pass
-        for off in [5, 6, 10, 8, 12, 4, 0]:
-            if off >= len(hex_data): continue
-            try: inner = bytes.fromhex(hex_data[off:])
-            except Exception: continue
-            decoded = decode_protobuf_dict(inner) or _wrap_manual(inner)
-            if decoded: candidates.append((off, decoded))
-        if not candidates: return
-        candidates.sort(key=lambda x: len(x[1]) if isinstance(x[1], dict) else 0, reverse=True)
-        best_off, decoded = candidates[0]
-        def _v(c, k):
-            if not isinstance(c, dict): return None
-            v = c.get(k) if k in c else c.get(str(k))
-            if isinstance(v, dict) and "data" in v: return v["data"]
-            return v
-        f5w = decoded.get("5") or decoded.get(5) if isinstance(decoded, dict) else None
-        f5 = f5w["data"] if isinstance(f5w, dict) and "data" in f5w else f5w
-        target = None
-        if isinstance(f5, dict):
-            for fk in [1, 2, 3, 4, 6]:
-                c = _v(f5, fk)
-                if c and str(c).isdigit() and 6 <= len(str(c)) <= 15:
-                    target = str(c); break
-        if not target: return
-        if not _accept_friend_request or not account_data: return
-        if await confirm_friend_request(target, account_data, tag=tag):
-            print_success(f"[FRIEND-{tag}] confirmation response received")
-    except Exception: pass
-
-async def _handle_team_invite(hex_data, pl, uid_str, current_account_data,
-                              current_key, current_iv, writer, grp: TeamGroup):
-    try:
-        candidates = []
-        for off in [10, 8, 6, 12, 14, 4, 16, 0, 20, 2]:
-            if off >= len(hex_data) or len(hex_data) - off < 4: continue
-            try: inner = bytes.fromhex(hex_data[off:])
-            except Exception: continue
-            dec = decode_protobuf_dict(inner)
-            if dec and isinstance(dec, dict) and len(dec) > 0:
-                candidates.append((off, "parser", dec)); continue
-            alt = _decode_proto_manual(inner)
-            if alt and len(alt) > 0:
-                candidates.append((off, "manual", {str(k): {"data": v} for k, v in alt.items()}))
-        if not candidates: return False
-        candidates.sort(key=lambda x: len(x[2]) if isinstance(x[2], dict) else 0, reverse=True)
-        best_off, decoder, dec = candidates[0]
-
-        def _unwrap(d, keys):
-            if not isinstance(d, dict): return None
-            for k in keys:
-                v = d.get(k) if k in d else d.get(str(k))
-                if isinstance(v, dict) and "data" in v: return v["data"]
-                if isinstance(v, dict): return v
-            return None
-
-        target_dict = None
-        for kp in [["5"], ["4"], ["6"], ["2"], ["1"]]:
-            u = _unwrap(dec, kp)
-            if isinstance(u, dict) and len(u) >= 3:
-                target_dict = u; break
-        if target_dict is None: target_dict = dec
-
-        def _g(d, k):
-            if not isinstance(d, dict): return None
-            v = d.get(k) if k in d else d.get(str(k))
-            if isinstance(v, dict) and "data" in v: return v["data"]
-            if isinstance(v, dict):
-                for kk in ["1","2","3","4","5","6","7","8"]:
-                    vv = v.get(kk) if kk in v else v.get(int(kk))
-                    if isinstance(vv, dict) and "data" in vv: return vv["data"]
-            return v
-
-        group_id = None
-        for k in list(target_dict.keys()):
-            c = _g(target_dict, k)
-            if isinstance(c, str) and 20 <= len(c) <= 40:
-                group_id = c; break
-        if not group_id:
-            for k in list(dec.keys()):
-                c = _g(dec, k)
-                if isinstance(c, str) and 20 <= len(c) <= 40:
-                    group_id = c; break
-
-        own_acc = str(current_account_data.get('account_id')) if current_account_data else None
-        inviter = None
-        all_f = list(target_dict.keys()) + list(dec.keys())
-        for k in all_f:
-            c = _g(target_dict, k) or _g(dec, k)
-            if c and str(c).isdigit() and 6 <= len(str(c)) <= 15:
-                if str(c) != uid_str and str(c) != own_acc:
-                    inviter = str(c); break
-
-        tc = None
-        for k in all_f:
-            c = _g(target_dict, k) or _g(dec, k)
-            if c and str(c).isdigit() and len(str(c)) == 7:
-                tc = str(c); break
-        if tc:
-            async with grp.lock:
-                if grp.team_code != tc:
-                    grp.team_code = tc
-                    banner_team_code(tc, uid_str)
-
-        is_member = (grp.leader_uid != uid_str)
-        if inviter and group_id and is_member:
-            async with grp.members_lock:
-                already = uid_str in grp.members
-            if already: return True
-            accepted = False
-            for attempt in range(3):
-                try:
-                    acc = accept_team_invite(int(inviter), group_id, current_key, current_iv)
-                    if writer and not writer.is_closing():
-                        writer.write(acc); await writer.drain()
-                        accepted = True; break
-                except Exception: pass
-                await asyncio.sleep(0.8)
-            if accepted:
-                await team_member_join(grp, uid_str)
-            return True
-        return False
-    except Exception: return False
-
-# ═══════════════════════════ FUNCTIONAL ═══════════════════════════
-async def functional_battle_royale(addrs, starter_packet, account_region, client_version,
-                                    key, iv, account_id="", account_data=None,
-                                    account_level=2, max_reconnects=10,
-                                    grp: Optional[TeamGroup] = None):
-    if grp is None:
-        grp = TeamGroup(0, TEAM_SIZE)
-    if not addrs or ":" not in str(addrs):
-        print_error(f"[FUNC] Missing TCP address for {account_id}")
-        return
-
-    reconnects = 0
-    ip, port = addrs.split(":")
-    play_matches: List[asyncio.Task] = []
-    no_response_count = 0
-    uid_str = str(account_id)
-    current_level = int(account_level or 2)
-    current_token = starter_packet
-    current_key = key; current_iv = iv
-    current_account_data = account_data
-    reconnect_count_total = 0
-    region_index = 0
-    current_search_region = account_region or REGION_ROTATION_LIST[0]
-    _writer_ref = {"w": None}
-
-    def _bg_match_done(t):
-        play_matches[:] = [m for m in play_matches if not m.done()]
-        print_info(f"[BG] match finished {uid_str} | running={len(play_matches)}")
-
-    async def trigger_post_match_refresh():
-        await asyncio.sleep(EXP_REFRESH_AFTER_MATCH_DELAY)
-        try:
-            cd = bot_state.account_credentials.get(uid_str)
-            if cd: await refresh_account_profile(cd)
-        except Exception: pass
-
-    async def _team_coordinator():
-        try:
-            deadline = time.time() + TEAM_PEER_WAIT_TIMEOUT
-            while time.time() < deadline:
-                async with grp.lock:
-                    n = len(grp.peers)
-                if n >= grp.size: break
-                await asyncio.sleep(0.4)
-
-            async with grp.lock:
-                is_leader = (grp.leader_uid == uid_str)
-                peers_snapshot = dict(grp.peers)
-
-            if not is_leader: return
-
-            await asyncio.sleep(TEAM_READY_DELAY)
-            print_success(f"[TEAM-{grp.tag()}] 👑 {uid_str} creating squad...")
-
-            async with grp.lock:
-                grp.team_code = None
-                grp.pk_code = None
-
-            own_id_num = None
-            if current_account_data: own_id_num = current_account_data.get('account_id')
-            if not own_id_num:
-                try: own_id_num = int(uid_str)
-                except Exception: own_id_num = 0
-
-            try:
-                pkt = create_team(current_key, current_iv, client_version)
-                if _writer_ref["w"] and not _writer_ref["w"].is_closing():
-                    _writer_ref["w"].write(pkt); await _writer_ref["w"].drain()
-                    await team_member_reset(grp, keep_leader=False)
-                    await team_member_join(grp, uid_str)
-                    print_info(f"[TEAM-{grp.tag()}] create_team sent ({len(pkt)}B)")
-            except Exception as e:
-                print_error(f"[TEAM-{grp.tag()}] create_team: {e}")
-
-            await asyncio.sleep(TEAM_CREATE_WAIT)
-
-            try:
-                await asyncio.sleep(2.0)
-                async with grp.lock:
-                    tc = grp.team_code
-                if tc: banner_team_code(tc, uid_str)
-                else: print_warning(f"[TEAM-{grp.tag()}] Team code not yet received")
-            except Exception: pass
-
-            peer_uids = []
-            for peer_uid, info in peers_snapshot.items():
-                if peer_uid == uid_str: continue
-                pa = None
-                try: pa = info["data"].get("account_id")
-                except Exception: pass
-                if not pa: pa = peer_uid
-                peer_uids.append(int(pa))
-
-            heartbeat_stop = asyncio.Event()
-            async def heartbeat_loop():
-                while not heartbeat_stop.is_set():
-                    try:
-                        if _writer_ref["w"] and not _writer_ref["w"].is_closing():
-                            pkt = team_fresh(int(own_id_num), current_key, current_iv)
-                            _writer_ref["w"].write(pkt); await _writer_ref["w"].drain()
-                    except Exception: pass
-                    try: await asyncio.wait_for(heartbeat_stop.wait(), timeout=TEAM_HEARTBEAT_INTERVAL)
-                    except asyncio.TimeoutError: pass
-            hb_task = asyncio.create_task(heartbeat_loop())
-
-            invite_start = time.time()
-            while time.time() - invite_start < TEAM_INVITE_MAX_TIME:
-                if not grp.active["flag"]: break
-                cnt = await team_member_count(grp)
-                if cnt >= grp.size: break
-                for tuid in peer_uids:
-                    async with grp.members_lock:
-                        joined = str(tuid) in grp.members
-                    if joined: continue
-                    try:
-                        inv = invite_player_in_team(tuid, current_key, current_iv, region=account_region)
-                        if _writer_ref["w"] and not _writer_ref["w"].is_closing():
-                            _writer_ref["w"].write(inv); await _writer_ref["w"].drain()
-                    except Exception: pass
-                    await asyncio.sleep(0.5)
-                try: await asyncio.wait_for(heartbeat_stop.wait(), timeout=TEAM_INVITE_CYCLE_WAIT)
-                except asyncio.TimeoutError: pass
-
-            final_cnt = await team_member_count(grp)
-            if final_cnt < grp.size:
-                heartbeat_stop.set()
-                try: hb_task.cancel(); await hb_task
-                except Exception: pass
-                return
-
-            await asyncio.sleep(TEAM_FINAL_WAIT)
-            heartbeat_stop.set()
-            try: hb_task.cancel(); await hb_task
-            except Exception: pass
-
-            while grp.active["flag"]:
-                try:
-                    async with grp.lock:
-                        if grp.leader_uid != uid_str: break
-                    oid = current_account_data.get('account_id', own_id_num) if current_account_data else own_id_num
-                    try:
-                        rdy = ready_for_game(int(oid), current_key, current_iv)
-                        if _writer_ref["w"] and not _writer_ref["w"].is_closing():
-                            _writer_ref["w"].write(rdy); await _writer_ref["w"].drain()
-                    except Exception: pass
-                    await asyncio.sleep(1.0)
-                    sm = start_match_team(int(oid), current_key, current_iv, region=account_region)
-                    if _writer_ref["w"] and not _writer_ref["w"].is_closing():
-                        _writer_ref["w"].write(sm); await _writer_ref["w"].drain()
-                except Exception: pass
-                try: await asyncio.wait_for(asyncio.sleep(5.0), timeout=5.5)
-                except asyncio.TimeoutError: pass
-        except asyncio.CancelledError: raise
-        except Exception as e:
-            print_error(f"[TEAM-{grp.tag()}] coordinator: {e}")
-
-    async def _member_match_trigger():
-        try:
-            await asyncio.sleep(TEAM_READY_DELAY + TEAM_MEMBER_START_DELAY)
-            async with grp.lock:
-                if grp.leader_uid == uid_str: return
-            my_id = current_account_data.get('account_id', uid_str) if current_account_data else uid_str
-            while grp.active["flag"]:
-                try:
-                    if _writer_ref["w"] and not _writer_ref["w"].is_closing():
-                        try:
-                            rdy = ready_for_game(int(my_id), current_key, current_iv)
-                            _writer_ref["w"].write(rdy); await _writer_ref["w"].drain()
-                        except Exception: pass
-                        await asyncio.sleep(1.0)
-                        sm = start_match_team(int(my_id), current_key, current_iv, region=account_region)
-                        _writer_ref["w"].write(sm); await _writer_ref["w"].drain()
-                except Exception: pass
-                try: await asyncio.wait_for(asyncio.sleep(5.0), timeout=5.5)
-                except asyncio.TimeoutError: pass
-        except asyncio.CancelledError: raise
-        except Exception: pass
-
-    try:
-        while True:
-            writer = None; gateway_ping_task = None
-            team_coord_task = None; member_trigger_task = None
-            try:
-                if current_account_data:
-                    fresh = None
-                    if current_account_data.get('auth_type') == 'guest' and current_account_data.get('auth_uid'):
-                        fresh = cache_get(str(current_account_data['auth_uid']))
-                    elif current_account_data.get('auth_type') == 'token' and current_account_data.get('auth_token'):
-                        fresh = cache_get(f"tok_{current_account_data['auth_token'][:20]}")
-                    if fresh:
-                        current_account_data = fresh
-                        current_key = fresh['aes_ak']; current_iv = fresh['iv_i']
-                        current_token = await build_tcp_startup_packet(
-                            fresh['account_id'], fresh['token'], fresh['server_time'],
-                            current_key, current_iv,
-                            region=fresh.get('region', account_region), typ='OnLine')
-                        try:
-                            lv = int(fresh.get('level', current_level) or current_level)
-                            if lv != current_level: current_level = lv
-                        except Exception: pass
-                    else:
-                        try:
-                            if current_account_data.get('auth_uid'):
-                                cache_invalidate(str(current_account_data['auth_uid']))
-                            if current_account_data.get('auth_token'):
-                                cache_invalidate(f"tok_{current_account_data['auth_token'][:20]}")
-                        except Exception: pass
-                        raise ConnectionError("Cache expired")
-
-                rip = await resolve_host_cloudflare(ip)
-                reader, writer = await asyncio.open_connection(rip, int(port))
-                _writer_ref["w"] = writer
-                raw_sock = writer.get_extra_info('socket')
-                if raw_sock: optimize_tcp_socket(raw_sock)
-                await asyncio.sleep(bypass_hello_delay())
-                writer.write(bytes.fromhex(current_token)); await writer.drain()
-                try:
-                    ka = await send_keep_alive(account_region)
-                    if ka and not writer.is_closing():
-                        writer.write(ka); await asyncio.wait_for(writer.drain(), timeout=3)
-                except Exception: pass
-
-                async def func_gateway_keepalive():
-                    ka_bytes = await send_keep_alive(account_region)
-                    while True:
-                        await asyncio.sleep(bypass_ka_jitter(5.0))
-                        try:
-                            if writer and not writer.is_closing():
-                                writer.write(ka_bytes); await writer.drain()
-                        except Exception: break
-                gateway_ping_task = asyncio.create_task(func_gateway_keepalive())
-
-                connection_start_time = asyncio.get_running_loop().time()
-                last_watchdog_check = connection_start_time
-                search_attempts = 0
-                if reconnect_count_total > 0 and (reconnect_count_total % REGION_ROTATE_EVERY_N == 0):
-                    region_index = (region_index + 1) % len(REGION_ROTATION_LIST)
-                    current_search_region = REGION_ROTATION_LIST[region_index]
-                else:
-                    current_search_region = account_region or REGION_ROTATION_LIST[region_index]
-
-                print_success(f"[FUNC-{grp.tag()}] TCP connected {uid_str} (DNS:{rip} Lvl:{current_level})")
-                reconnects = 0; no_response_count = 0
-
-                async with grp.lock:
-                    grp.peers[uid_str] = {
-                        "writer": writer, "data": current_account_data,
-                        "key": current_key, "iv": current_iv}
-                    if grp.leader_uid is None:
-                        grp.leader_uid = uid_str
-                        print_success(f"[TEAM-{grp.tag()}] 👑 {uid_str} is leader")
-
-                if TEAM_MODE:
-                    team_coord_task = asyncio.create_task(_team_coordinator())
-                    member_trigger_task = asyncio.create_task(_member_match_trigger())
-                else:
-                    await start_game_battle_royale(current_search_region, client_version,
-                                                   writer, current_key, current_iv)
-
-                while True:
-                    play_matches[:] = [m for m in play_matches if not m.done()]
-                    active = await _get_match_count(uid_str)
-                    try: bot_state.update_status(uid_str, "IN_QUEUE" if active == 0 else "IN_MATCH", active)
-                    except Exception: pass
-
-                    now = asyncio.get_running_loop().time()
-                    if now - last_watchdog_check >= MATCH_WATCHDOG_CHECK:
-                        last_watchdog_check = now
-                        sd = now - connection_start_time
-                        if sd > MATCH_SEARCH_TIMEOUT:
-                            if active > 0:
-                                connection_start_time = now
-                            else:
-                                raise ConnectionError("Search watchdog")
-                    if search_attempts >= MAX_SEARCH_ATTEMPTS:
-                        raise ConnectionError("Max attempts")
-
-                    try:
-                        data = await asyncio.wait_for(reader.read(8192), timeout=0.5)
-                    except asyncio.TimeoutError:
-                        no_response_count += 1
-                        if TEAM_MODE:
-                            if no_response_count > TEAM_IDLE_ITERS_TEAM:
-                                raise ConnectionError("Team idle timeout")
-                        else:
-                            if no_response_count > 80: raise ConnectionError("idle")
-                        continue
-
-                    if not data: raise ConnectionError("closed")
-                    hex_data = data.hex()
-                    pl = len(data)
-                    no_response_count = 0
-
-                    try:
-                        tc = extract_team_code_from_bytes(data)
-                        if tc:
-                            async with grp.lock:
-                                if grp.team_code != tc:
-                                    grp.team_code = tc
-                                    should_banner = True
-                                else:
-                                    should_banner = False
-                            if should_banner:
-                                banner_team_code(tc, uid_str)
-                    except Exception: pass
-
-                    if hex_data.startswith("0600") and pl > 20:
-                        await _process_social_packet(data, current_account_data, tag="MAIN")
-                        continue
-
-                    if hex_data.startswith("05") and pl > 10:
-                        await _handle_team_invite(hex_data, pl, uid_str, current_account_data,
-                                                  current_key, current_iv, writer, grp)
-                        continue
-
-                    if hex_data.startswith("0300") and 10 < pl < 30:
-                        continue
-
-                    if hex_data.startswith("0300") and pl >= 300:
-                        print_colored("=" * 60, Colors.GREEN)
-                        print_colored("MATCH FOUND! Loading...", Colors.GREEN)
-                        print_colored("=" * 60, Colors.GREEN)
-
-                        for tk in (team_coord_task, member_trigger_task):
-                            if tk and not tk.done():
-                                tk.cancel()
-                                try: await tk
-                                except asyncio.CancelledError: pass
-                        team_coord_task = None; member_trigger_task = None
-                        grp.active["flag"] = False
-
-                        try:
-                            res = json.loads(await decode_protobuf(hex_data[10:]))
-                            token = udp_key = match_code = server_ip_port = None
-                            match_account_id = block_val = None
-
-                            if '42' in res and 'data' in res['42']:
-                                match_code = res['42']['data']
-                            if '2' in res and 'data' in res['2'] and isinstance(res['2']['data'], str):
-                                server_ip_port = res['2']['data']
-                            if '3' in res and 'data' in res['3']:
-                                udp_key = res['3']['data']
-                            if '4' in res and 'data' in res['4']:
-                                token = res['4']['data']
-                            if '1' in res and 'data' in res['1']:
-                                match_account_id = res['1']['data']
-
-                            if '5' in res and 'data' in res['5'] and isinstance(res['5']['data'], dict):
-                                r5 = res['5']['data']
-                                server_ip_port = r5.get('2', {}).get('data') or server_ip_port
-                                udp_key = r5.get('3', {}).get('data') or udp_key
-                                token = r5.get('4', {}).get('data') or token
-                                if '42' in r5: match_code = r5['42']['data']
-                                block_val = r5.get('1', {}).get('data') or block_val
-
-                            effective = match_account_id or account_id or "BD_BOT"
-                            if token and udp_key and match_code and server_ip_port:
-                                acc_tok = current_account_data.get('access_token', '') if current_account_data else ""
-                                thunder, sharma = await build_match_startup_packets(
-                                    token, udp_key, match_code, effective, block_val or 0,
-                                    server_ip=server_ip_port, region=account_region,
-                                    client_version=client_version, access_token=acc_tok,
-                                    mode_id=BR_MODE_ID, map_id=BR_MAP_ID)
-
-                                try:
-                                    _uid_num = None
-                                    if current_account_data:
-                                        _uid_num = current_account_data.get('uid') or \
-                                                   current_account_data.get('auth_uid') or \
-                                                   current_account_data.get('open_id')
-                                    _uid_num = int(_uid_num) if _uid_num else int(effective)
-                                    _name = (current_account_data or {}).get('nickname', f"Player_{_uid_num}")
-                                    _acc_id = int(effective)
-                                    sm_pkt = build_start_match_v2(
-                                        _acc_id, _uid_num, _name, server_ip_port, udp_key,
-                                        token, match_code=str(match_code), region=account_region,
-                                        key=current_key, iv=current_iv, framed=True)
-                                    if writer and not writer.is_closing():
-                                        writer.write(sm_pkt); await writer.drain()
-                                        print_success(f"[START-MATCH] sent {len(sm_pkt)}B uid={_uid_num} name={_name}")
-                                except Exception as _e:
-                                    print_warning(f"[START-MATCH] {_e}")
-
-                                match_index = await _inc_match(uid_str)
-                                print_colored(f"[MATCH #{match_index}] UDP -> {server_ip_port} (BACKGROUND)", Colors.CYAN)
-
-                                new_match = asyncio.create_task(play_game(
-                                    server_ip_port, thunder, sharma, udp_key, match_code,
-                                    effective, current_search_region, client_version,
-                                    current_key, current_iv,
-                                    match_index=match_index, on_match_complete=trigger_post_match_refresh))
-                                play_matches.append(new_match)
-                                new_match.add_done_callback(_bg_match_done)
-
-                                await team_member_leave(grp, uid_str)
-                                await team_member_reset(grp, keep_leader=False)
-                                async with grp.lock:
-                                    grp.pk_code = None
-                                    grp.team_code = None
-                                    grp.peers[uid_str] = {
-                                        "writer": writer,
-                                        "data": current_account_data,
-                                        "key": current_key, "iv": current_iv}
-                                    if not grp.leader_uid:
-                                        grp.leader_uid = uid_str
-
-                                grp.active["flag"] = True
-
-                                _w = 0.0
-                                while (await _get_match_count(uid_str)) >= MAX_BG_MATCHES and _w < BG_CAP_WAIT_MAX:
-                                    await asyncio.sleep(0.5); _w += 0.5
-
-                                await asyncio.sleep(BG_RESTART_DELAY)
-
-                                if TEAM_MODE:
-                                    team_coord_task = asyncio.create_task(_team_coordinator())
-                                    member_trigger_task = asyncio.create_task(_member_match_trigger())
-                                else:
-                                    await start_game_battle_royale(
-                                        current_search_region, client_version,
-                                        writer, current_key, current_iv)
-
-                                connection_start_time = asyncio.get_running_loop().time()
-                                last_watchdog_check = connection_start_time
-                                no_response_count = 0
-                                search_attempts = 0
-                                reconnect_count_total += 1
-                                continue
-                            else:
-                                await safe_close_writer(writer)
-                                await asyncio.sleep(NON_MATCH_RECONNECT_DELAY)
-                                break
-                        except Exception as e:
-                            print_error(f"[FUNC-{grp.tag()}] Match parse: {e}")
-                            await safe_close_writer(writer)
-                            await asyncio.sleep(NON_MATCH_RECONNECT_DELAY)
-                            break
-
-                    if 30 <= pl <= 40: continue
-
-            except asyncio.CancelledError:
-                for m in play_matches:
-                    if not m.done(): m.cancel()
-                if play_matches:
-                    await asyncio.gather(*play_matches, return_exceptions=True)
-                play_matches.clear()
-                if gateway_ping_task: gateway_ping_task.cancel()
-                async with grp.lock:
-                    grp.peers.pop(uid_str, None)
-                    if grp.leader_uid == uid_str:
-                        grp.leader_uid = None
-                await team_member_leave(grp, uid_str)
-                raise
-            except Exception as e:
-                if gateway_ping_task: gateway_ping_task.cancel()
-                print_error(f"[FUNC-{grp.tag()}] TCP state {uid_str}: {e}")
-                play_matches[:] = [m for m in play_matches if not m.done()]
-                await safe_close_writer(writer)
-                if "Cache expired" in str(e):
-                    break
-                reconnect_count_total += 1
-                reconnects += 1
-                if reconnects > max_reconnects:
-                    reconnects = 0
-                    await asyncio.sleep(3)
-                    continue
-                await asyncio.sleep(bypass_human_reconnect_delay(reconnects))
-            finally:
-                grp.active["flag"] = False
-                for tk in (team_coord_task, member_trigger_task):
-                    if tk and not tk.done():
-                        tk.cancel()
-                        try: await tk
-                        except (asyncio.CancelledError, Exception): pass
-                if gateway_ping_task: gateway_ping_task.cancel()
-                await safe_close_writer(writer)
-                async with grp.lock:
-                    grp.peers.pop(uid_str, None)
-                    if grp.leader_uid == uid_str:
-                        grp.leader_uid = None
-                await team_member_leave(grp, uid_str)
-                grp.active["flag"] = True
-    except asyncio.CancelledError:
-        for m in play_matches:
-            if not m.done(): m.cancel()
-        if play_matches: await asyncio.gather(*play_matches, return_exceptions=True)
-        play_matches.clear()
-        raise
-
-# ═══════════════════════════ INFORMATIONAL ═══════════════════════════
-async def informational(addrs, starter_packet, key, iv, region="IND", max_reconnects=3, account_data=None):
-    if not addrs or ":" not in str(addrs): return
-    uid_str = str(account_data.get('account_id')) if account_data else ""
-    reconnects = 0
-    ip, port = addrs.split(":")
-    while True:
-        writer = None; ping_task = None
-        try:
-            rip = await resolve_host_cloudflare(ip)
-            reader, writer = await asyncio.open_connection(rip, int(port))
-            if uid_str: bot_state.register_writer(uid_str, writer)
-            rs = writer.get_extra_info('socket')
-            if rs: optimize_tcp_socket(rs)
-            writer.write(bytes.fromhex(starter_packet)); await writer.drain()
-            reconnects = 0
-            try:
-                ka = await send_keep_alive(region)
-                if ka and not writer.is_closing():
-                    writer.write(ka); await asyncio.wait_for(writer.drain(), timeout=3)
-            except Exception: pass
-            async def info_ka():
-                ka = await send_keep_alive(region)
-                while True:
-                    await asyncio.sleep(5)
-                    try:
-                        if writer and not writer.is_closing():
-                            writer.write(ka); await writer.drain()
-                    except Exception: break
-            ping_task = asyncio.create_task(info_ka())
-            while True:
-                data = await reader.read(8192)
-                if not data: raise ConnectionError("closed")
-        except asyncio.CancelledError:
-            if ping_task: ping_task.cancel()
-            if uid_str: bot_state.unregister_writer(uid_str, writer)
-            await safe_close_writer(writer); raise
-        except Exception:
-            if ping_task: ping_task.cancel()
-            if uid_str: bot_state.unregister_writer(uid_str, writer)
-            await safe_close_writer(writer)
-            reconnects += 1
-            if reconnects > max_reconnects:
-                await asyncio.sleep(3); reconnects = 0
-            else: await asyncio.sleep(1)
-
-# ═══════════════════════════ GUILD (PROTO ONLY) ═══════════════════════════
-def _get_region_from_jwt(jwt_token):
-    try:
-        p = jwt_token.split('.')[1]; p += '=' * (-len(p) % 4)
-        d = json.loads(base64.urlsafe_b64decode(p))
-        return (d.get('lock_region') or d.get('noti_region') or 'IND').upper()
-    except Exception: return "IND"
-
-
-def _get_region_url(region):
-    region = str(region).upper()
-    if region == "IND": return "https://client.ind.freefiremobile.com"
-    if region in ["BR", "US", "NA"]: return "https://client.us.freefiremobile.com"
-    return "https://clientbp.ggpolarbear.com"
-
-
-def _create_clan_payload(clan_id):
-    if not _CLAN_PB_AVAILABLE: return None
-    try:
-        msg = reqClan_pb2.MyMessage(); msg.field_1 = int(clan_id)
-        return AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(
-            pad(msg.SerializeToString(), AES.block_size))
-    except Exception: return None
-
-
-async def join_clan(jwt_token, clan_id):
-    if not _CLAN_PB_AVAILABLE: return False
-    try:
-        region = _get_region_from_jwt(jwt_token)
-        base_url = _get_region_url(region)
-        url = base_url.rstrip("/") + "/RequestJoinClan"
-        payload = _create_clan_payload(clan_id)
-        if not payload: return False
-        hdrs = {"Authorization": f"Bearer {jwt_token}", "X-Unity-Version": "2018.4.11f1",
-                "X-GA": "v1 1", "ReleaseVersion": "OB55",
-                "Content-Type": "application/octet-stream",
-                "Host": base_url.replace("https://", ""),
-                "Connection": "Keep-Alive", "Accept-Encoding": "gzip"}
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
-            async with s.post(url, headers=hdrs, data=payload, ssl=ctx) as r:
-                return r.status == 200
-    except Exception: return False
-
-
-# ═══════════════════════════ ACCOUNT HELPERS ═══════════════════════════
-def _gf_field(ld, key, default=None):
-    if not ld: return default
-    v = ld.get(str(key), {})
-    if isinstance(v, dict): return v.get("data", default)
-    return v if v is not None else default
-
-def _register_credentials(ad):
-    try:
-        acc_id = str(ad['account_id'])
-        bot_state.account_credentials[acc_id] = ad
-        if ad.get('auth_uid'): bot_state.account_credentials[str(ad['auth_uid'])] = ad
-        if ad.get('auth_token'): bot_state.account_credentials[f"tok_{ad['auth_token'][:20]}"] = ad
-    except Exception: pass
-
-async def refresh_account_profile(ad_or_uid):
-    try:
-        if isinstance(ad_or_uid, str):
-            uid = str(ad_or_uid); ad = bot_state.account_credentials.get(uid)
-        else:
-            ad = ad_or_uid; uid = str(ad.get('account_id')) if ad else "?"
-        if not ad: return
-        token = ad.get('token'); acc_id = ad.get('account_id')
-        srv = ad.get('server_url'); rel = ad.get('release_version')
-        if not (token and acc_id and srv and rel): return
-        data = await get_player_personal_show(int(acc_id), token, srv, rel)
-        if not data: return
-        pd = data.get(1, {}) if isinstance(data.get(1), dict) else {}
-        nickname = pd.get(3); lvl = pd.get(6); exp = pd.get(7)
-        if exp is None: return
-        try:
-            exp = int(exp); lvl = int(lvl) if lvl else 1
-        except Exception: return
-        aid = str(acc_id)
-        if aid not in bot_state.accounts:
-            bot_state.register_account(aid, nickname or f"Player_{aid}",
-                                       region=ad.get('region', 'IND'), level=lvl,
-                                       exp=exp, auth_uid=ad.get('auth_uid'))
-            return
-        bot_state.update_exp(aid, exp, lvl)
-        if nickname: bot_state.accounts[aid]["nickname"] = nickname
-        _update_cache_profile(ad, lvl, exp)
-        ad['level'] = lvl; ad['exp'] = exp
-        if nickname: ad['nickname'] = nickname
-    except Exception: pass
-
-async def choose_region(region, jwt_token, login_url, release_version):
-    region_code = region.upper()
-    url = f"{login_url.rstrip('/')}/ChooseRegion"
-    proto = create_proto({1: region_code})
-    payload = bytes.fromhex(encrypt_aes(proto.hex()))
-    hdrs = {
-        "Accept-Encoding": "gzip",
-        "Authorization": f"Bearer {jwt_token}",
-        "Connection": "Keep-Alive",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "ReleaseVersion": f"{release_version}",
-        "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-        "X-GA": "v1 1", "X-GA-SV": str(int(time.time())),
-        "X-Unity-Version": "2018.4.12f1",
-    }
-    try:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
-            async with s.post(url, data=payload, headers=hdrs, ssl=ctx) as r:
-                body = await r.read()
-                print_info(f"[CHOOSE-REGION] {region} → HTTP {r.status} | {body[:80]!r}")
-                return r.status
-    except Exception as e:
-        print_error(f"[CHOOSE-REGION] {e}"); return None
-
-async def process_account_uid_pass(uid, password, region_override=None, device_id=None, device_profile=None, reported_ip=None, force_fresh=False):
-    uid = str(uid)
-    # A device-specific match login must not reuse a payload from an old identity.
-    cached = None if force_fresh or device_id is not None or device_profile is not None or reported_ip is not None else cache_get(uid)
-    if cached and not _cached_login_compatible(cached, region_override, uid=uid, password=password):
-        cached = None
-    if cached:
-        cached = dict(cached)  # Runtime marker must not be persisted in the memo/file.
-        cached['_cache_hit'] = True
-        acc_id = str(cached['account_id'])
-        bot_state.register_account(uid=acc_id,
-            nickname=cached.get('nickname', f"Player_{acc_id}"),
-            region=cached.get('region', 'IND'),
-            level=cached.get('level', 1), exp=cached.get('exp', 0),
-            likes=cached.get('likes', 0), auth_uid=uid)
-        print_success(f"[CACHE] {acc_id} loaded")
-        _register_credentials(cached); return cached
-
-    print_info(f"[LOGIN] UID {uid}...")
-    try:
-        async with _LOGIN_SEMAPHORE:
-            region = (region_override or "IND").upper()
-            vc = await version_config(region)
-            if not vc:
-                print_error("[LOGIN] Stopped at version configuration")
-                return None
-            release_version, client_version, server_url, gop_1, app_version = vc
-            lang = REGION_LANG.get(region, "en")
-
-            tg = await get_access_token(uid, password)
-            if not tg:
-                print_error("[LOGIN] Stopped at guest token grant")
-                return None
-            open_id, access_token, platform = tg
-
-            major_payload, login_payload = await get_payload(
-                access_token, open_id, platform, client_version, lang, device_id=device_id, device_profile=device_profile, reported_ip=reported_ip, region=region)
-            res_json = await major_login(major_payload, server_url, release_version, reference_profile=(region == "IND"))
-            if not res_json:
-                print_error("[LOGIN] Stopped at MajorLogin")
-                return None
-
-            def _gd(k):
-                v = res_json.get(str(k))
-                if isinstance(v, dict) and "data" in v: return v["data"]
-                if k in res_json and not isinstance(res_json[k], dict): return res_json[k]
-                if isinstance(v, dict): return v.get("data")
-                return None
-
-            acc_id_raw = _gd(1); region_raw = _gd(2) or region
-            jwt_token = _gd(8); server_url_raw = _gd(10); server_time = _gd(21)
-            aes_ak, iv_i = _extract_key_iv(res_json)
-            if not jwt_token or not server_url_raw or not aes_ak:
-                print_error("[LOGIN] MajorLogin response missing required session fields")
-                return None
-
-            getlogin_json = await get_login_data(login_payload, jwt_token, server_url_raw, release_version)
-            if not getlogin_json:
-                print_error("[LOGIN] Stopped at GetLoginData")
-                return None
-
-        func_addrs = _gf_field(getlogin_json, 14)
-        info_addrs = _gf_field(getlogin_json, 32)
-        if not func_addrs or not info_addrs:
-            print_error("[LOGIN] GetLoginData response missing server addresses")
-            return None
-
-        level = int(_gf_field(getlogin_json, 6, 1) or 1)
-        exp = int(_gf_field(getlogin_json, 7, 0) or 0)
-        likes = int(_gf_field(getlogin_json, 8, 0) or 0)
-        nickname = _gf_field(getlogin_json, 4, f"Player_{acc_id_raw}") or f"Player_{acc_id_raw}"
-        region_final = region_raw or _gf_field(getlogin_json, 3, region) or region
-        acc_id = str(acc_id_raw)
-
-        bot_state.register_account(acc_id, nickname, region_final, level, exp, likes, auth_uid=uid)
-        print_success(f"[OK] {acc_id} | {nickname} | Lvl{level}")
-
-        ad = {
-            'account_id': acc_id_raw, 'nickname': nickname, 'region': region_final,
-            'level': level, 'exp': exp, 'likes': likes,
-            'open_id': open_id, 'access_token': access_token, 'platform': str(platform),
-            'uid': uid,
-            'token': jwt_token, 'server_time': server_time,
-            'aes_ak': aes_ak, 'iv_i': iv_i,
-            'functional_addrs': func_addrs, 'informational_addrs': info_addrs,
-            'clan_id': _gf_field(getlogin_json, 20, 0) or 0,
-            'clan_compiled_data': _gf_field(getlogin_json, 55, '') or '',
-            'release_version': release_version, 'client_version': client_version,
-            'server_url': server_url_raw, 'login_payload_data': login_payload,
-            'auth_type': 'guest', 'auth_uid': uid, 'auth_password': password,
-            'major_login_profile': major_login_profile.PROFILE_ID if region == 'IND' else 'legacy',
-        }
-        _register_credentials(ad); cache_set(uid, ad); return ad
-    except Exception as e:
-        print_error(f"[LOGIN] Unexpected error: {type(e).__name__}")
-        return None
-
-async def process_account_token(access_token, region_override=None, device_id=None, device_profile=None, reported_ip=None, force_fresh=False):
-    cache_key = f"tok_{access_token[:20]}"
-    cached = None if force_fresh or device_id is not None or device_profile is not None or reported_ip is not None else cache_get(cache_key)
-    if cached and not _cached_login_compatible(cached, region_override, access_token=access_token):
-        cached = None
-    if cached:
-        cached = dict(cached)  # Runtime marker must not be persisted in the memo/file.
-        cached['_cache_hit'] = True
-        acc_id = str(cached['account_id'])
-        bot_state.register_account(uid=acc_id,
-            nickname=cached.get('nickname', f"Player_{acc_id}"),
-            region=cached.get('region', 'IND'),
-            level=cached.get('level', 1), exp=cached.get('exp', 0),
-            likes=cached.get('likes', 0))
-        print_success(f"[CACHE] token -> {acc_id}")
-        _register_credentials(cached); return cached
-
-    print_info("[LOGIN] Token...")
-    try:
-        async with _LOGIN_SEMAPHORE:
-            region = (region_override or "IND").upper()
-            vc = await version_config(region)
-            if not vc: return None
-            release_version, client_version, server_url, gop_1, app_version = vc
-            lang = REGION_LANG.get(region, "en")
-
-            url = f"https://100067.connect.garena.com/oauth/token/inspect?token={access_token}"
-            hdrs = {"User-Agent": "GarenaMSDK/4.0.19P4(G011A ;Android 9;en;US;)"}
-            resp = await asyncio.to_thread(
-                lambda: httpx.get(url, headers=hdrs, timeout=10, verify=False))
-            d = resp.json()
-            if 'error' in d: return None
-            open_id = d.get('open_id'); platform = d.get('platform', 4)
-            if not open_id: return None
-
-            major_payload, login_payload = await get_payload(
-                access_token, open_id, str(platform), client_version, lang, device_id=device_id, device_profile=device_profile, reported_ip=reported_ip, region=region)
-            res_json = await major_login(major_payload, server_url, release_version, reference_profile=(region == "IND"))
-            if not res_json: return None
-
-            def _gd(k):
-                v = res_json.get(str(k))
-                if isinstance(v, dict) and "data" in v: return v["data"]
-                if k in res_json and not isinstance(res_json[k], dict): return res_json[k]
-                if isinstance(v, dict): return v.get("data")
-                return None
-
-            acc_id_raw = _gd(1); region_raw = _gd(2) or region
-            jwt_token = _gd(8); server_url_raw = _gd(10); server_time = _gd(21)
-            aes_ak, iv_i = _extract_key_iv(res_json)
-            if not jwt_token or not server_url_raw or not aes_ak: return None
-
-            getlogin_json = await get_login_data(login_payload, jwt_token, server_url_raw, release_version)
-            if not getlogin_json: return None
-
-        func_addrs = _gf_field(getlogin_json, 14)
-        info_addrs = _gf_field(getlogin_json, 32)
-        if not func_addrs or not info_addrs: return None
-
-        level = int(_gf_field(getlogin_json, 6, 1) or 1)
-        exp = int(_gf_field(getlogin_json, 7, 0) or 0)
-        likes = int(_gf_field(getlogin_json, 8, 0) or 0)
-        nickname = _gf_field(getlogin_json, 4, f"Player_{acc_id_raw}") or f"Player_{acc_id_raw}"
-        region_final = region_raw or _gf_field(getlogin_json, 3, region) or region
-        acc_id = str(acc_id_raw)
-
-        bot_state.register_account(acc_id, nickname, region_final, level, exp, likes)
-        print_success(f"[OK] token {acc_id} | {nickname} | Lvl{level}")
-
-        ad = {
-            'account_id': acc_id_raw, 'nickname': nickname, 'region': region_final,
-            'level': level, 'exp': exp, 'likes': likes,
-            'open_id': open_id, 'access_token': access_token, 'platform': str(platform),
-            'uid': open_id,
-            'token': jwt_token, 'server_time': server_time,
-            'aes_ak': aes_ak, 'iv_i': iv_i,
-            'functional_addrs': func_addrs, 'informational_addrs': info_addrs,
-            'clan_id': _gf_field(getlogin_json, 20, 0) or 0,
-            'clan_compiled_data': _gf_field(getlogin_json, 55, '') or '',
-            'release_version': release_version, 'client_version': client_version,
-            'server_url': server_url_raw, 'login_payload_data': login_payload,
-            'auth_type': 'token', 'auth_token': access_token,
-            'major_login_profile': major_login_profile.PROFILE_ID if region == 'IND' else 'legacy',
-        }
-        _register_credentials(ad); cache_set(cache_key, ad); return ad
-    except Exception as e:
-        # Exceptions from token inspection can contain its credential-bearing URL.
-        print_error(f"[LOGIN] Token error: {type(e).__name__}")
-        return None
-
-async def run_account_worker(ad, label, grp: TeamGroup,
-                             region_override=None, clan_override=None):
-    acc_id = str(ad['account_id'])
-    info_task = None; exp_task = None; ping_task = None
-    try:
-        reg = (region_override or ad.get('region') or 'IND').upper()
-        tcp_online = await build_tcp_startup_packet(
-            ad['account_id'], ad['token'], ad['server_time'],
-            ad['aes_ak'], ad['iv_i'], region=reg, typ='OnLine')
-        tcp_chat = await build_tcp_startup_packet(
-            ad['account_id'], ad['token'], ad['server_time'],
-            ad['aes_ak'], ad['iv_i'], region=reg, typ='ChaT')
-
-        # Guild join is available only through the explicit terminal action.
-        info_task = asyncio.create_task(informational(
-            ad.get('informational_addrs'), tcp_chat, ad['aes_ak'], ad['iv_i'],
-            region=reg, account_data=ad))
-
-        async def exp_refresher():
-            try:
-                f = bot_state.account_credentials.get(acc_id)
-                if f: await refresh_account_profile(f)
-            except Exception: pass
-            while True:
-                await asyncio.sleep(EXP_REFRESH_INTERVAL + random.uniform(-3.0, 3.0))
-                try:
-                    f = bot_state.account_credentials.get(acc_id)
-                    if f: await refresh_account_profile(f)
-                except Exception: pass
-        exp_task = asyncio.create_task(exp_refresher())
-
-        if ENABLE_HTTP_PING:
-            try:
-                _phost = str(ad.get("server_url") or PING_URL).rstrip("/")
-                _purl = _phost if _phost.endswith("/Ping") else (_phost + "/Ping")
-                ping_task = asyncio.create_task(ping_worker(
-                    acc_id, ad["token"], ad["release_version"], region=reg, ping_url=_purl))
-                print_success(f"[PING] started {acc_id}")
-            except Exception: pass
-
-        while True:
-            try:
-                await functional_battle_royale(
-                    ad.get('functional_addrs'), tcp_online, reg, ad['client_version'],
-                    ad['aes_ak'], ad['iv_i'], account_id=acc_id, account_data=ad,
-                    account_level=int(ad.get('level', 2) or 2), grp=grp)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                print_error(f"[RETRY] {label}: {e}")
-            print_warning(f"[RETRY] {label} session ended, restart {SESSION_RETRY_DELAY}s")
-            try: bot_state.update_status(acc_id, "RECONNECTING")
-            except Exception: pass
-            await asyncio.sleep(SESSION_RETRY_DELAY)
-    except asyncio.CancelledError: raise
-    except Exception as e: print_error(f"run_account_worker {label}: {e}")
-    finally:
-        for t in (info_task, exp_task, ping_task):
-            if t and not t.done(): t.cancel()
-        for t in (info_task, exp_task, ping_task):
-            if t:
-                try: await t
-                except Exception: pass
-
-async def account_loop_guest(uid, password, grp: TeamGroup,
-                             region_override=None, clan_override=None):
-    uid = str(uid)
-    acc_id = None
-    while True:
-        try:
-            try: bot_state.update_status(uid, "CONNECTING")
-            except Exception: pass
-            ad = await process_account_uid_pass(uid, password, region_override)
-            if not ad:
-                try: bot_state.update_status(uid, "ERROR")
-                except Exception: pass
-                await asyncio.sleep(15); continue
-            acc_id = str(ad['account_id'])
-            bot_state.auth_to_game_id[uid] = acc_id
-            bot_state.game_to_auth_id[acc_id] = uid
-            await run_account_worker(ad, uid, grp, region_override, clan_override)
-            await asyncio.sleep(3)
-        except asyncio.CancelledError:
-            try:
-                bot_state.update_status(uid, "OFFLINE")
-                if acc_id: bot_state.update_status(acc_id, "OFFLINE")
-            except Exception: pass
-            break
-        except Exception as e:
-            print_error(f"Error {uid}: {e}, retry 10s")
-            await asyncio.sleep(10)
-
-async def account_loop_token(token, grp: TeamGroup,
-                             region_override=None, clan_override=None):
-    label = token[:10]
-    while True:
-        try:
-            ad = await process_account_token(token, region_override)
-            if not ad:
-                await asyncio.sleep(15); continue
-            await run_account_worker(ad, label, grp, region_override, clan_override)
-            await asyncio.sleep(3)
-        except asyncio.CancelledError: break
-        except Exception as e:
-            print_error(f"Token error: {e}, retry 10s")
-            await asyncio.sleep(10)
-
-# ═══════════════════════════ CREATE ACCOUNTS ═══════════════════════════
-async def create_four_accounts(region: str, clan_id: str, count: int = 4, password: str = "SINGH"):
-    bot_state.creating = True
-    bot_state.create_progress = []
-
-    def _prog(s):
-        try:
-            print(f"[CREATE] {s}"); bot_state.log(s, "info")
-        except Exception: pass
-        bot_state.create_progress.append(s)
-
-    try:
-        _prog(f"⌛ version config {region}...")
-        vc = await version_config(region)
-        if not vc:
-            _prog("❌ version config failed"); return []
-        release_v, remote_v, login_url, gop_1, app_version = vc
-        if not login_url.endswith("/"): login_url += "/"
-        lang = REGION_LANG.get(region.upper(), "en")
-        game_version = remote_v or app_version
-        _prog(f"✅ Version OK | rel={release_v} | game={game_version}")
-
-        created = []
-        for i in range(count):
-            _prog(f"⌛ Creating bot {i+1}/{count}...")
-            try:
-                if i > 0:
-                    _prog("   → wait 5s (rate limit)")
-                    await asyncio.sleep(5.0)
-
-                uid = None
-                for ra in range(5):
-                    uid = await register_account(password, gop_1, app_version)
-                    if uid: break
-                    _prog(f"   → register retry {ra+1}/5")
-                    await asyncio.sleep(5.0)
-                if not uid:
-                    _prog(f"❌ bot {i+1}: register failed"); continue
-                _prog(f"   → UID {uid}")
-                await asyncio.sleep(2.0)
-
-                tok = await grant_token(uid, password, gop_1, app_version)
-                if not tok:
-                    _prog(f"❌ bot {i+1}: grant failed"); continue
-                open_id = tok["open_id"]; access_token = tok["access_token"]
-                platform = tok.get("platform", 4)
-
-                major_payload, login_payload = await get_payload(
-                    access_token, open_id, platform, game_version, lang, region=region)
-                if not major_payload:
-                    _prog(f"❌ bot {i+1}: payload failed"); continue
-
-                nickname_final = generate_bot_name()
-                mr = await major_register(release_v, access_token, open_id,
-                                          nickname_final, game_version, login_url, lang)
-                if not mr:
-                    _prog(f"❌ bot {i+1}: MajorRegister failed"); continue
-
-                def _mrg(k, d=None):
-                    v = mr.get(str(k))
-                    if isinstance(v, dict) and "data" in v: return v["data"]
-                    return v if v is not None else d
-                mr_acc_id = _mrg(3)
-                _prog(f"   → Register OK name={nickname_final} acc={mr_acc_id}")
-                await asyncio.sleep(3.0)
-
-                res_json = None
-                for attempt in range(3):
-                    mp, lp = await get_payload(access_token, open_id, platform, game_version, lang, region=region)
-                    _prog(f"   → MajorLogin #{attempt+1}/3")
-                    res_json = await major_login(mp, login_url, release_v, reference_profile=(region.upper() == "IND"))
-                    if res_json and (("8" in res_json) or (8 in res_json)):
-                        major_payload = mp; login_payload = lp; break
-                    res_json = None
-                    await asyncio.sleep(2.0)
-                if not res_json:
-                    _prog(f"❌ bot {i+1}: MajorLogin failed"); continue
-
-                def _gd(k):
-                    v = res_json.get(str(k))
-                    if isinstance(v, dict) and "data" in v: return v["data"]
-                    if k in res_json and not isinstance(res_json[k], dict): return res_json[k]
-                    if isinstance(v, dict): return v.get("data")
-                    return None
-
-                jwt_token = _gd(8); server_url_raw = _gd(10)
-                server_time = _gd(21); acc_id_raw = _gd(1)
-                if not jwt_token:
-                    _prog(f"❌ bot {i+1}: no JWT"); continue
-
-                if not server_url_raw:
-                    _prog(f"   → ChooseRegion({region})")
-                    cr_status = await choose_region(region, jwt_token, login_url, release_v)
-                    if cr_status != 200:
-                        _prog(f"❌ bot {i+1}: ChooseRegion {cr_status}"); continue
-                    await asyncio.sleep(2.0)
-                    res_json2 = None
-                    for attempt in range(3):
-                        mp2, lp2 = await get_payload(access_token, open_id, platform, game_version, lang, region=region)
-                        _prog(f"   → MajorLogin#2 {attempt+1}/3")
-                        res_json2 = await major_login(mp2, login_url, release_v, reference_profile=(region.upper() == "IND"))
-                        if res_json2 and (("10" in res_json2) or (10 in res_json2)):
-                            res_json = res_json2; login_payload = lp2; break
-                        res_json2 = None
-                        await asyncio.sleep(2.0)
-                    if not res_json2:
-                        _prog(f"❌ bot {i+1}: no server_url"); continue
-                    res_json = res_json2
-
-                    def _gd2(k):
-                        v = res_json.get(str(k))
-                        if isinstance(v, dict) and "data" in v: return v["data"]
-                        if k in res_json and not isinstance(res_json[k], dict): return res_json[k]
-                        if isinstance(v, dict): return v.get("data")
-                        return None
-                    jwt_token = _gd2(8); server_url_raw = _gd2(10)
-                    server_time = _gd2(21); acc_id_raw = _gd2(1)
-                    if not server_url_raw:
-                        _prog(f"❌ bot {i+1}: no server_url"); continue
-
-                _prog(f"   ✅ server_url {server_url_raw}")
-
-                aes_ak, iv_i = _extract_key_iv(res_json)
-                if not aes_ak or not iv_i:
-                    _prog(f"❌ bot {i+1}: AES fail"); continue
-
-                ld = None; func_addrs = None; info_addrs = None
-                for attempt in range(5):
-                    if attempt > 0:
-                        await asyncio.sleep(3.0)
-                        _prog("   → refresh session...")
-                        mp, lp = await get_payload(access_token, open_id, platform, game_version, lang, region=region)
-                        res_json = await major_login(mp, login_url, release_v, reference_profile=(region.upper() == "IND"))
-                        if res_json:
-                            def _gdr(k):
-                                v = res_json.get(str(k))
-                                if isinstance(v, dict) and "data" in v: return v["data"]
-                                if k in res_json and not isinstance(res_json[k], dict): return res_json[k]
-                                if isinstance(v, dict): return v.get("data")
-                                return None
-                            jwt_token = _gdr(8); server_url_raw = _gdr(10)
-                            login_payload = lp
-                    ld = await get_login_data(login_payload, jwt_token, server_url_raw, release_v)
-                    if ld:
-                        func_addrs = _gf_field(ld, 14); info_addrs = _gf_field(ld, 32)
-                        if func_addrs and info_addrs: break
-                    _prog(f"   → TCP addrs missing {attempt+1}/5")
-
-                if not func_addrs or not info_addrs:
-                    _prog(f"❌ bot {i+1}: no TCP addrs"); continue
-
-                level = 1; exp = 0; likes = 0
-                if ld:
-                    level = int(_gf_field(ld, 6, 1) or 1)
-                    exp = int(_gf_field(ld, 7, 0) or 0)
-                    likes = int(_gf_field(ld, 8, 0) or 0)
-                    nickname_final = _gf_field(ld, 4, nickname_final) or nickname_final
-
-                ad = {
-                    'account_id': acc_id_raw, 'nickname': nickname_final,
-                    'region': region, 'level': level, 'exp': exp, 'likes': likes,
-                    'open_id': open_id, 'access_token': access_token,
-                    'platform': str(platform), 'uid': uid,
-                    'token': jwt_token, 'server_time': server_time,
-                    'aes_ak': aes_ak, 'iv_i': iv_i,
-                    'functional_addrs': func_addrs,
-                    'informational_addrs': info_addrs,
-                    'release_version': release_v, 'client_version': game_version,
-                    'server_url': server_url_raw, 'login_payload_data': login_payload,
-                    'auth_type': 'guest', 'auth_uid': uid, 'auth_password': password,
-                    'major_login_profile': major_login_profile.PROFILE_ID if region.upper() == 'IND' else 'legacy',
-                }
-                _register_credentials(ad); cache_set(uid, ad); created.append(ad)
-                _prog(f"✅ bot {i+1}: {nickname_final} | UID {acc_id_raw} | Lvl {level}")
-                await asyncio.sleep(0.6)
-            except Exception as e:
-                _prog(f"❌ bot {i+1}: {e}")
-                traceback.print_exc()
-
-        if not created:
-            _prog("❌ No accounts created."); return []
-
-        try:
-            existing = load_accounts()
-            known = {str(a.get("uid")) for a in existing}
-            new_entries = []
-            for a in created:
-                u = str(a['auth_uid'])
-                if u not in known:
-                    new_entries.append({
-                        "uid":      u,
-                        "password": a['auth_password'],
-                        "region":   region,
-                        "clan_id":  clan_id or "",
-                    })
-            all_entries = existing + new_entries
-            with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
-                for acc in all_entries:
-                    uid_v     = acc.get("uid", "")
-                    pw_v      = acc.get("password", "")
-                    reg_v     = acc.get("region", "IND")
-                    clan_v    = acc.get("clan_id") or ""
-                    # format: uid|password||region||||||clan_id
-                    f.write(f"{uid_v}|{pw_v}||{reg_v}||||||{clan_v}\n")
-            _prog(f"📦 {len(new_entries)} accounts saved")
-        except Exception as e:
-            _prog(f"⚠️ save: {e}")
-
-        _prog(f"🚀 Starting {len(created)} workers...")
-        for i, a in enumerate(created):
-            grp = _next_group()
-            task = asyncio.create_task(account_loop_guest(
-                str(a['auth_uid']), a['auth_password'], grp,
-                region_override=region, clan_override=clan_id))
-            bot_state.account_workers[str(a['auth_uid'])] = task
-            _prog(f"   → worker {i+1}/{len(created)}")
-            await asyncio.sleep(0.35)
-
-        _prog(f"✅ {len(created)} bots launched.")
-        return created
-    except Exception as e:
-        _prog(f"❌ create error: {e}")
-        traceback.print_exc(); return []
-    finally:
-        bot_state.creating = False
-
-# ═══════════════════════════ LOAD / GROUPS ═══════════════════════════
-def load_accounts():
-    accounts = []
-    if os.path.exists(ACCOUNTS_FILE):
-        try:
-            with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    parts = line.split("|")
-                    # format: uid|password||region||||||clan_id
-                    uid      = parts[0].strip() if len(parts) > 0 else ""
-                    password = parts[1].strip() if len(parts) > 1 else ""
-                    region   = parts[3].strip() if len(parts) > 3 else "IND"
-                    clan_id  = parts[9].strip() if len(parts) > 9 else ""
-                    if uid:
-                        accounts.append({
-                            "uid":      uid,
-                            "password": password,
-                            "region":   region or "IND",
-                            "clan_id":  clan_id or None,
-                        })
-        except Exception as e:
-            print_error(f"load: {e}")
-    if not accounts and FALLBACK_UID and FALLBACK_PASSWORD:
-        accounts.append({"uid": FALLBACK_UID, "password": FALLBACK_PASSWORD})
-    return accounts
-
-def make_squad_groups(accounts: List[dict]) -> List[Tuple[TeamGroup, List[dict]]]:
-    groups = []
-    for gi, i in enumerate(range(0, len(accounts), TEAM_SIZE)):
-        chunk = accounts[i:i + TEAM_SIZE]
-        grp = TeamGroup(gi, size=len(chunk))
-        _ACTIVE_GROUPS[gi] = grp
-        groups.append((grp, chunk))
-    return groups
-
-_group_counter = {"n": 0}
-
-def _next_group() -> TeamGroup:
-    g = TeamGroup(_group_counter["n"], TEAM_SIZE)
-    _ACTIVE_GROUPS[_group_counter["n"]] = g
-    _group_counter["n"] += 1
-    return g
-
-_STARTED_KEYS: set = set()
-_START_LOCK = asyncio.Lock()
-
-async def spawn_worker_unique(key: str, coro):
-    async with _START_LOCK:
-        existing = bot_state.account_workers.get(key)
-        if existing and not existing.done():
-            print_warning(f"[SKIP] Worker running {key}")
-            return existing
-        _STARTED_KEYS.add(key)
-        task = asyncio.create_task(coro)
-        bot_state.account_workers[key] = task
-        print_info(f"[START] Worker {key}")
-        return task
-
-# ═══════════════════════════ ENTRY POINT ═══════════════════════════
-async def _auto_start_workers() -> None:
-    """
-    If AUTO_START=1 env var is set, load accs.txt and spawn all workers
-    immediately on boot without waiting for a Telegram command.
-    """
-    accounts = load_accounts()
-    if not accounts:
-        print_info("[AUTO-START] accs.txt is empty — skipping auto-start.")
-        return
-
-    print_info(f"[AUTO-START] Launching {len(accounts)} account worker(s)…")
-    groups = make_squad_groups(accounts)
-    for grp, chunk in groups:
-        for rec in chunk:
-            uid   = str(rec.get("uid"))
-            pw    = rec.get("password", "SINGH")
-            reg   = rec.get("region", "IND")
-            clan  = rec.get("clan_id", "") or None
-            coro  = account_loop_guest(
-                uid, pw, grp, region_override=reg, clan_override=clan
-            )
-            await spawn_worker_unique(uid, coro)
-            await asyncio.sleep(0.5)
-    print_info("[AUTO-START] All workers launched.")
-
-
-async def _main() -> None:
-    import tg_control
-
-    tasks = [asyncio.create_task(tg_control.run(), name="tg_control")]
-
-    if os.environ.get("AUTO_START", "").strip() == "1":
-        print_info("AUTO_START=1 — auto-starting workers in 5 s…")
-        await asyncio.sleep(5)
-        tasks.append(asyncio.create_task(_auto_start_workers(), name="auto_start"))
-
-    print_info("MIDxCYBERZONE running. Ctrl-C to stop.")
-    try:
-        await asyncio.gather(*tasks)
-    except (asyncio.CancelledError, KeyboardInterrupt):
-        pass
-    finally:
-        for t in tasks:
-            t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        print_info("Shutdown complete.")
-
-
-if __name__ == "__main__":
-    asyncio.run(_main())
+_E=bytes.fromhex('c083a262ae392bfd77e1b85d16fa2f65245a0acca954dcfdeac12dce41ba6459')
+_M=bytes.fromhex('29a62fc80a6fddd592bf76298095b0a6e8f2cc278f73ff5c4d87571932a9bf74')
+_B=_b.b85decode(''.join(_P).encode('ascii'))
+_H=len(b'LUCKYHUBPY\x01')+32
+_BODY,_TAG=_B[:-32],_B[-32:]
+if not _m.compare_digest(_TAG,_m.new(_M,_BODY,_h.sha256).digest()): raise SystemExit('Protected file damaged')
+_nonce=_B[len(b'LUCKYHUBPY\x01')+16:_H]
+_C=_B[_H:-32]; _O=bytearray(); _i=0
+while len(_O)<len(_C):
+ _O.extend(_m.new(_E,b'LUCKY-HUB-PY-STREAM-v1'+_nonce+_s.pack('>Q',_i),_h.sha256).digest()); _i+=1
+exec(compile(bytes(a^b for a,b in zip(_C,_O)),__file__,'exec'),globals(),globals())
