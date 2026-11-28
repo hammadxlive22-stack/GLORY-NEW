@@ -304,7 +304,7 @@ async def _action_join_clan(chat_id: int) -> None:
     if not accounts:
         await send_message(
             chat_id,
-            "❌ No accounts in <code>accounts.json</code>. Run option 1 first.",
+            "❌ No accounts in <code>accs.txt</code>. Run option 1 first.",
             reply_markup=_main_menu_markup(),
         )
         return
@@ -350,7 +350,7 @@ async def _action_join_clan(chat_id: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Menu action 3 — Start matches from accounts.json
+# Menu action 3 — Start matches from accs.txt
 # ---------------------------------------------------------------------------
 async def _action_start_matches(chat_id: int) -> None:
     a = _app()
@@ -358,7 +358,7 @@ async def _action_start_matches(chat_id: int) -> None:
     if not accounts:
         await send_message(
             chat_id,
-            "❌ No accounts in <code>accounts.json</code>. Run option 1 first.",
+            "❌ No accounts in <code>accs.txt</code>. Run option 1 first.",
             reply_markup=_main_menu_markup(),
         )
         return

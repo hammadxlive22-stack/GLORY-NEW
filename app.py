@@ -42,7 +42,7 @@ _START_MATCH_PROTO = None
 # ═══════════════════════════ CONFIG ═══════════════════════════
 WEB_HOST = "0.0.0.0"
 WEB_PORT = int(os.environ.get("PORT", 20343))
-ACCOUNTS_FILE = "accounts.json"
+ACCOUNTS_FILE = "accs.txt"
 TOKEN_CACHE_FILE = "token_cache.json"
 DEVICES_FILE = "devices.json"
 TOKEN_CACHE_TTL = 4500
@@ -3305,22 +3305,28 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
             _prog("❌ No accounts created."); return []
 
         try:
-            existing = []
-            if os.path.exists(ACCOUNTS_FILE):
-                try:
-                    with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
-                        existing = json.load(f) or []
-                        if not isinstance(existing, list): existing = []
-                except Exception: existing = []
-            known = {str(a.get("uid")) for a in existing if isinstance(a, dict)}
+            existing = load_accounts()
+            known = {str(a.get("uid")) for a in existing}
+            new_entries = []
             for a in created:
                 u = str(a['auth_uid'])
                 if u not in known:
-                    existing.append({"uid": u, "password": a['auth_password'],
-                                     "region": region, "clan_id": clan_id})
+                    new_entries.append({
+                        "uid":      u,
+                        "password": a['auth_password'],
+                        "region":   region,
+                        "clan_id":  clan_id or "",
+                    })
+            all_entries = existing + new_entries
             with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
-                json.dump(existing, f, indent=2)
-            _prog(f"📦 {len(created)} accounts saved")
+                for acc in all_entries:
+                    uid_v     = acc.get("uid", "")
+                    pw_v      = acc.get("password", "")
+                    reg_v     = acc.get("region", "IND")
+                    clan_v    = acc.get("clan_id") or ""
+                    # format: uid|password||region||||||clan_id
+                    f.write(f"{uid_v}|{pw_v}||{reg_v}||||||{clan_v}\n")
+            _prog(f"📦 {len(new_entries)} accounts saved")
         except Exception as e:
             _prog(f"⚠️ save: {e}")
 
@@ -3348,9 +3354,25 @@ def load_accounts():
     if os.path.exists(ACCOUNTS_FILE):
         try:
             with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list): accounts = [a for a in data if isinstance(a, dict)]
-        except Exception as e: print_error(f"load: {e}")
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split("|")
+                    # format: uid|password||region||||||clan_id
+                    uid      = parts[0].strip() if len(parts) > 0 else ""
+                    password = parts[1].strip() if len(parts) > 1 else ""
+                    region   = parts[3].strip() if len(parts) > 3 else "IND"
+                    clan_id  = parts[9].strip() if len(parts) > 9 else ""
+                    if uid:
+                        accounts.append({
+                            "uid":      uid,
+                            "password": password,
+                            "region":   region or "IND",
+                            "clan_id":  clan_id or None,
+                        })
+        except Exception as e:
+            print_error(f"load: {e}")
     if not accounts and FALLBACK_UID and FALLBACK_PASSWORD:
         accounts.append({"uid": FALLBACK_UID, "password": FALLBACK_PASSWORD})
     return accounts
@@ -3390,12 +3412,12 @@ async def spawn_worker_unique(key: str, coro):
 # ═══════════════════════════ ENTRY POINT ═══════════════════════════
 async def _auto_start_workers() -> None:
     """
-    If AUTO_START=1 env var is set, load accounts.json and spawn all workers
+    If AUTO_START=1 env var is set, load accs.txt and spawn all workers
     immediately on boot without waiting for a Telegram command.
     """
     accounts = load_accounts()
     if not accounts:
-        print_info("[AUTO-START] accounts.json is empty — skipping auto-start.")
+        print_info("[AUTO-START] accs.txt is empty — skipping auto-start.")
         return
 
     print_info(f"[AUTO-START] Launching {len(accounts)} account worker(s)…")
